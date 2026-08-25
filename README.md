@@ -16,6 +16,12 @@ It needs a real terminal (TTY). Arrow keys, Enter, and Esc are the main controls
 - SQL console for arbitrary statements
 - Bound parameters for row changes and query-builder filters (values are not concatenated into SQL)
 
+<img width="1155" height="660" alt="image" src="https://github.com/user-attachments/assets/ead7fe24-7a20-4285-a134-1a9e1457d0a5" />
+
+<img width="1157" height="665" alt="image" src="https://github.com/user-attachments/assets/6ca101cf-948b-466c-aad7-204f8b043413" />
+
+
+
 ## Requirements
 
 - Linux (or another Unix-like system) with an interactive terminal
