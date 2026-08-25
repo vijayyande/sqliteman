@@ -1,0 +1,1 @@
+/usr/bin/c++ -Wl,--dependency-file=CMakeFiles/sqliteman.dir/link.d CMakeFiles/sqliteman.dir/src/main.cpp.o CMakeFiles/sqliteman.dir/src/tui.cpp.o CMakeFiles/sqliteman.dir/src/db.cpp.o CMakeFiles/sqliteman.dir/src/app.cpp.o -o sqliteman  /usr/lib/x86_64-linux-gnu/libsqlite3.so

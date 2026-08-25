@@ -1,0 +1,7 @@
+/home/vijay/qtide1/qtide1/sqliteman/build/CMakeFiles/sqliteman.dir
+/home/vijay/qtide1/qtide1/sqliteman/build/CMakeFiles/edit_cache.dir
+/home/vijay/qtide1/qtide1/sqliteman/build/CMakeFiles/rebuild_cache.dir
+/home/vijay/qtide1/qtide1/sqliteman/build/CMakeFiles/list_install_components.dir
+/home/vijay/qtide1/qtide1/sqliteman/build/CMakeFiles/install.dir
+/home/vijay/qtide1/qtide1/sqliteman/build/CMakeFiles/install/local.dir
+/home/vijay/qtide1/qtide1/sqliteman/build/CMakeFiles/install/strip.dir
