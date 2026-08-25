@@ -262,4 +262,4 @@ Runtime notes:
 
 ## License
 
-Same license as the parent repository, if one is declared there.
+Apache 2.
