@@ -1,6 +1,7 @@
 #include "filebrowser.h"
 
 #include "db.h"
+#include "flavor.h"
 #include "widgets.h"
 
 #include <sys/stat.h>
@@ -261,7 +262,7 @@ std::optional<std::string> browseForDatabase(Tui& t, const std::string& startDir
         sel = std::clamp(sel, 0, std::max(0, n - 1));
 
         t.begin();
-        t.titleBar("SQLite Manager", "Open a database");
+        t.titleBar(kAppName, "Open a database");
         t.text(1, 1, "▸ " + dir.string(), theme::Accent, t.cols() - 2);
 
         const bool wide = t.cols() >= 96;

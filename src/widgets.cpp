@@ -429,7 +429,7 @@ void messageBox(Tui& t, const std::string& title, const std::string& text, bool 
 }
 
 std::optional<std::string> inputBox(Tui& t, const std::string& title, const std::string& label,
-                                    const std::string& initial) {
+                                    const std::string& initial, bool secret) {
     Backdrop back(t);
     TextBuffer buf;
     buf.set(initial);
@@ -438,7 +438,18 @@ std::optional<std::string> inputBox(Tui& t, const std::string& title, const std:
         const Rect r = centered(t, 7, 70);
         drawDialog(t, r, title);
         t.text(r.y + 1, r.x + 3, label, theme::PanelAccent, r.w - 6);
-        buf.draw(t, {r.y + 3, r.x + 3, 1, r.w - 6}, theme::InputFocus, true);
+        if (secret) {
+            // Only the length shows: one star per character, not per byte.
+            TextBuffer mask;
+            size_t chars = 0;
+            for (const unsigned char c : buf.text) {
+                chars += (c & 0xC0) != 0x80;
+            }
+            mask.set(std::string(chars, '*'));
+            mask.draw(t, {r.y + 3, r.x + 3, 1, r.w - 6}, theme::InputFocus, true);
+        } else {
+            buf.draw(t, {r.y + 3, r.x + 3, 1, r.w - 6}, theme::InputFocus, true);
+        }
         t.text(r.y + r.h - 2, r.x + 3, "Enter confirm · Esc cancel · Ctrl+U clear", theme::PanelMuted, r.w - 6);
         t.flush();
         const KeyEvent k = t.readKey();

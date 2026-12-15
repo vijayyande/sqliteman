@@ -1,10 +1,17 @@
 # sqliteman
 
-A full-screen SQLite manager for the terminal, for Windows 10+ and Linux. Browse for database files, edit rows in dialogs, and build queries visually.
+A full-screen database manager for the terminal, for Windows 10+ and Linux. Browse for database files, edit rows in dialogs, and build queries visually.
+
+It builds two programs from the same screens:
+
+| Program | Databases | Needs at run time |
+| --- | --- | --- |
+| `sqliteman` | SQLite files | nothing (one static file) |
+| `dbman` | SQLite files **and** anything with an ODBC driver: PostgreSQL, MySQL/MariaDB, SQL Server, Oracle, Db2, Access, … | the ODBC driver of your database (built into Windows; unixODBC on Linux) |
 
 ## Features
 
-- **Recent files** on the start screen: the last 10 databases, remembered between runs
+- **Recent files** on the start screen: the last 10 databases (and, in `dbman`, server connections), remembered between runs
 - **File browser** with sizes, dates, type-to-search, hidden-file and databases-only filters, drive switching on Windows, and a preview of the tables inside a database
 - **Workspace** with a table/view list, structure panel and live data preview
 - **Data grid** with sorting, filtering, paging and CSV export
@@ -29,17 +36,17 @@ cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -S . -B build-windows -DSQLITE_AMALGAM
 cmake --build build-windows
 ```
 
-The result is `build-windows\sqliteman.exe`. Visual Studio's compiler also works.
+The results are `build-windows\sqliteman.exe` and `build-windows\dbman.exe`. Visual Studio's compiler also works. Add `-DBUILD_DBMAN=OFF` to build only `sqliteman`.
 
 ### Linux
 
 ```bash
-sudo apt install build-essential cmake libsqlite3-dev
+sudo apt install build-essential cmake libsqlite3-dev unixodbc-dev
 cmake -S . -B build-linux -DCMAKE_BUILD_TYPE=Release
 cmake --build build-linux
 ```
 
-Or run `bash build-linux.sh`, which builds, self-tests and writes `build-linux/build.log`.
+`dbman` is only built when `unixodbc-dev` is installed. Or run `bash build-linux.sh`, which builds, self-tests and writes `build-linux/build.log`.
 
 The `build/` folder in the repository holds an older Linux build of the previous version.
 
@@ -49,7 +56,21 @@ The `build/` folder in the repository holds an older Linux build of the previous
 sqliteman                    start screen
 sqliteman data.sqlite        open (or create) a database
 sqliteman --self-test        check the database layer
+dbman                        start screen with "Connect to a database server…"
+dbman "Driver={PostgreSQL Unicode};Server=host;Database=db;UID=me"   connect directly
+dbman --self-test-odbc       check the ODBC layer (creates a temporary Access file on Windows)
 ```
+
+## Connecting to other databases (dbman)
+
+Choose **Connect to a database server…** and pick a configured data source (DSN), an installed driver, or type a connection string. For a driver, `dbman` asks for host, port, database and user, and builds the string.
+
+- You need the ODBC driver of your database installed: for example *PostgreSQL Unicode*, *MySQL ODBC*, *ODBC Driver for SQL Server*, or Oracle's. On Linux, register drivers with unixODBC (`odbcinst -j`).
+- Passwords are asked for in a masked box. They are never written to the recent list; reopening a saved connection asks for the password again.
+- Rows are edited through the table's primary key. Tables without one, and views, are read-only.
+- SQL generation follows the database: quoting, `LIMIT` / `TOP` / `FETCH FIRST`, and column types for new tables. Renaming tables and columns is not available on Access, which has no SQL for it.
+- Tables outside the default schema appear as `schema.table`; system schemas are hidden.
+- Tested here only against Microsoft Access through its ODBC driver. The other databases follow the ODBC standard and are untested.
 
 Use a terminal with 256 colours and a font with box-drawing characters (Windows Terminal works well).
 
@@ -90,7 +111,10 @@ src/filebrowser.cpp   file browser
 src/recent.cpp        recent files list
 src/query.cpp         query model and SQL generation
 src/querybuilder.cpp  visual query builder
-src/db.cpp            SQLite access
+src/db.cpp            database interface and SQLite access
+src/odbc.cpp          ODBC access (dbman)
+src/connect.cpp       connection dialog (dbman)
+src/odbctest.cpp      ODBC self-test (dbman)
 ```
 
 ## License

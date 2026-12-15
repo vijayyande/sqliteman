@@ -78,7 +78,7 @@ std::string primaryKeyOf(const std::vector<ColumnInfo>& cols) {
 }
 
 // Joins the new table to an earlier one when a foreign key links them.
-void guessJoin(const Database& db, Query& q, int index) {
+void guessJoin(const Db& db, Query& q, int index) {
     QTable& added = q.tables[static_cast<size_t>(index)];
     for (const auto& fk : db.foreignKeys(added.name)) {
         for (int i = 0; i < index; ++i) {
@@ -148,7 +148,7 @@ void editJoin(Tui& t, Query& q, int index) {
     tb.column = right[static_cast<size_t>(b)];
 }
 
-void addTable(Tui& t, Database& db, Query& q) {
+void addTable(Tui& t, Db& db, Query& q) {
     std::string err;
     const std::vector<DbObject> objects = db.listObjects(err);
     std::vector<std::string> names;
@@ -384,7 +384,7 @@ bool askCondition(Tui& t, const std::string& column, std::string& op, std::strin
     return true;
 }
 
-std::optional<std::string> runQueryBuilder(Tui& t, Database& db, Query& q) {
+std::optional<std::string> runQueryBuilder(Tui& t, Db& db, Query& q) {
     View v;
     Grid grid;
     std::string lastSql;
@@ -406,7 +406,7 @@ std::optional<std::string> runQueryBuilder(Tui& t, Database& db, Query& q) {
 
     while (true) {
         std::vector<Value> binds;
-        const std::string sql = q.sql(&binds, 50);
+        const std::string sql = q.sql(db, &binds, 50);
         if (sql != lastSql || binds != lastBinds) {
             lastSql = sql;
             lastBinds = binds;
@@ -430,7 +430,7 @@ std::optional<std::string> runQueryBuilder(Tui& t, Database& db, Query& q) {
             t.box(r, "SQL", theme::Border, theme::Panel);
             TextBuffer shown;
             shown.multiline = true;
-            shown.text = q.sql(nullptr);
+            shown.text = q.sql(db, nullptr);
             shown.draw(t, {r.y + 1, r.x + 2, r.h - 2, r.w - 4}, theme::Panel, false, true);
         }
         const Rect res{bottomY, sqlW, bottomH, t.cols() - sqlW};
@@ -476,7 +476,7 @@ std::optional<std::string> runQueryBuilder(Tui& t, Database& db, Query& q) {
             v.pane = kCanvas;
         } else if ((k.key == Key::F5 || k.is('r')) && nTables > 0) {
             std::vector<Value> full;
-            const std::string all = q.sql(&full);
+            const std::string all = q.sql(db, &full);
             const QueryResult result = db.execute(all, full);
             if (result.ok) {
                 showFullResult(t, result);
@@ -484,7 +484,7 @@ std::optional<std::string> runQueryBuilder(Tui& t, Database& db, Query& q) {
                 messageBox(t, "Query failed", result.error, true);
             }
         } else if (k.is('e') && nTables > 0) {
-            return q.sql(nullptr) + ";";
+            return q.sql(db, nullptr) + ";";
         } else if (k.is('u')) {
             q.distinct = !q.distinct;
         } else if (k.is('l')) {

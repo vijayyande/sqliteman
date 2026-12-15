@@ -1,8 +1,12 @@
 #include "app.h"
 
 #include "filebrowser.h"
+#include "flavor.h"
 #include "querybuilder.h"
 #include "recent.h"
+#ifdef SQLMAN_ODBC
+#include "connect.h"
+#endif
 
 #include <algorithm>
 #include <cstdlib>
@@ -58,7 +62,9 @@ App::App(std::string initialPath) : pendingPath_(std::move(initialPath)) {}
 int App::run() {
     if (!pendingPath_.empty()) {
         tui_.begin();
-        if (openPath(pendingPath_)) {
+        const bool opened = recent::isConnection(pendingPath_) ? openConnection(recent::connectionString(pendingPath_))
+                                                               : openPath(pendingPath_);
+        if (opened) {
             workspace();
         }
     }
@@ -68,21 +74,67 @@ int App::run() {
 }
 
 bool App::openPath(const std::string& path) {
+    auto sqlite = std::make_unique<Database>();
     std::string err;
-    if (!db_.open(path, err)) {
+    if (!sqlite->open(path, err)) {
         messageBox(tui_, "Cannot open " + path, err, true);
         return false;
     }
+    return adopt(std::move(sqlite), path == ":memory:" ? std::string() : path);
+}
+
+// Makes `db` the current database. A failed open never gets here, so the
+// previous database stays usable.
+bool App::adopt(std::unique_ptr<Db> db, const std::string& recentEntry) {
+    db_ = std::move(db);
     query_ = Query{};
     console_.clear();
-    if (path != ":memory:") {
-        recent::add(path);
+    if (recentEntry.empty()) {
+        return true;
+    }
+    if (recent::isConnection(recentEntry)) {
+        recent::addConnection(recent::connectionString(recentEntry));
+    } else {
+        recent::add(recentEntry);
     }
     return true;
 }
 
+#ifdef SQLMAN_ODBC
+bool App::connectServer() {
+    std::string saved;
+    auto db = connectDialog(tui_, saved);
+    return db && adopt(std::move(db), "odbc:" + saved);
+}
+
+bool App::openConnection(const std::string& connectionString) {
+    std::string saved;
+    auto db = reconnect(tui_, connectionString, saved);
+    return db && adopt(std::move(db), "odbc:" + saved);
+}
+#else
+bool App::connectServer() {
+    return false;
+}
+
+bool App::openConnection(const std::string&) {
+    return false;
+}
+#endif
+
+// This program's share of the recent list: files, plus connections in dbman.
+std::vector<std::string> App::recentEntries() const {
+    std::vector<std::string> out;
+    for (auto& e : recent::load()) {
+        if (kOdbcBuild || !recent::isConnection(e)) {
+            out.push_back(std::move(e));
+        }
+    }
+    return out;
+}
+
 bool App::chooseDatabase() {
-    const std::string start = db_.isOpen() ? fs::path(db_.path()).parent_path().string() : std::string();
+    const std::string start = db_->isOpen() ? fs::path(db_->path()).parent_path().string() : std::string();
     const auto path = browseForDatabase(tui_, start);
     return path && openPath(*path);
 }
@@ -96,26 +148,34 @@ bool App::home() {
         "███████║╚██████╔╝███████╗██║   ██║   ███████╗",
         "╚══════╝ ╚══▀▀═╝ ╚══════╝╚═╝   ╚═╝   ╚══════╝",
     };
-    const std::vector<std::string> items = {
-        "Browse files…",
-        "Open a path…",
-        db_.isOpen() ? "Back to " + fs::path(db_.path()).filename().string() : "Temporary in-memory database",
-        "Quit",
-    };
+    enum Act { ActBrowse, ActPath, ActConnect, ActSession, ActQuit };
+    std::vector<std::string> items = {"Browse files…", "Open a path…"};
+    std::vector<Act> acts = {ActBrowse, ActPath};
+    if (kOdbcBuild) {
+        items.emplace_back("Connect to a database server…");
+        acts.push_back(ActConnect);
+    }
+    items.push_back(db_->isOpen() ? "Back to " + db_->name() : "Temporary in-memory database");
+    acts.push_back(ActSession);
+    items.emplace_back("Quit");
+    acts.push_back(ActQuit);
     const int nItems = static_cast<int>(items.size());
-    std::vector<std::string> files = recent::load();
+    std::vector<std::string> files = recentEntries();
     // The actions come first, then one entry per recent file.
-    int sel = db_.isOpen() ? 2 : (files.empty() ? 0 : nItems);
+    int sel = db_->isOpen() ? nItems - 2 : (files.empty() ? 0 : nItems);
     int scroll = 0;
 
     auto openRecent = [&](int index) {
         const std::string path = files[static_cast<size_t>(index)];
+        if (recent::isConnection(path)) {
+            return openConnection(recent::connectionString(path));
+        }
         std::error_code ec;
         // Opening a missing path would silently create an empty database.
         if (!fs::exists(path, ec)) {
             if (confirmBox(tui_, "File not found", path + "\n\nRemove it from the recent list?")) {
                 recent::remove(path);
-                files = recent::load();
+                files = recentEntries();
             }
             return false;
         }
@@ -130,13 +190,23 @@ bool App::home() {
         const int wanted = nItems + recentRows + 2;
 
         tui_.begin();
-        tui_.titleBar("SQLite Manager", "console database workbench");
+        tui_.titleBar(kAppName, "console database workbench");
         int y = 2;
         // The logo gives way to the recent list on short terminals.
         if (tui_.rows() >= wanted + 12 && tui_.cols() >= 50) {
-            const int x = (tui_.cols() - 45) / 2;
+            // dbman is not only SQLite: its logo stops after the "SQL".
+            const int logoCols = kOdbcBuild ? 25 : 45;
+            const int x = (tui_.cols() - logoCols) / 2;
             for (int i = 0; i < 6; ++i) {
-                tui_.text(y + i, x, logo[i], Style{81 - i * 6, 234, kBold});
+                std::string line = logo[i];
+                if (kOdbcBuild) {
+                    size_t pos = 0;
+                    for (int chars = 0; pos < line.size() && chars < logoCols; ++chars) {
+                        pos += (static_cast<unsigned char>(line[pos]) >= 0xF0 ? 4 : static_cast<unsigned char>(line[pos]) >= 0xE0 ? 3 : static_cast<unsigned char>(line[pos]) >= 0xC0 ? 2 : 1);
+                    }
+                    line.resize(pos);
+                }
+                tui_.text(y + i, x, line, Style{81 - i * 6, 234, kBold});
             }
             y += 7;
             tui_.text(y, (tui_.cols() - 27) / 2, "M A N A G E R   ·   2 . 0", theme::Muted);
@@ -177,16 +247,19 @@ bool App::home() {
                            hi ? theme::CellSel : theme::Panel);
             } else if (item >= nItems) {
                 const int index = item - nItems;
-                const fs::path p(files[static_cast<size_t>(index)]);
+                const std::string& entry = files[static_cast<size_t>(index)];
+                const bool server = recent::isConnection(entry);
+                const fs::path p(server ? std::string() : entry);
                 std::error_code ec;
-                const bool missing = !fs::exists(p, ec);
+                const bool missing = !server && !fs::exists(p, ec);
                 const Style st = hi ? theme::CellSel : (missing ? theme::PanelMuted : theme::Panel);
                 const std::string number = index < 9 ? std::to_string(index + 1) + "  " : "   ";
-                const std::string name = p.filename().string() + (missing ? "  (missing)" : "");
+                const std::string name = server ? "⇄ " + recent::connectionLabel(recent::connectionString(entry))
+                                                : p.filename().string() + (missing ? "  (missing)" : "");
                 tui_.field(row, r.x + 2, r.w - 4, marker + number + name, st);
                 const int used = Tui::width(marker + number + name) + 3;
                 const int room = r.w - 4 - used;
-                if (room >= 12) {
+                if (room >= 12 && !server) {
                     Style dim = st;
                     if (!hi) {
                         dim = theme::PanelMuted;
@@ -214,9 +287,9 @@ bool App::home() {
         } else if (k.key == Key::Delete && onFile) {
             // Only the list entry is removed, never the file.
             recent::remove(files[static_cast<size_t>(sel - nItems)]);
-            files = recent::load();
-        } else if (k.key == Key::Esc || k.isCtrl('c') || (k.key == Key::Enter && sel == 3)) {
-            if (confirmBox(tui_, "Quit", "Close SQLite Manager?")) {
+            files = recentEntries();
+        } else if (k.key == Key::Esc || k.isCtrl('c') || (k.key == Key::Enter && !onFile && acts[static_cast<size_t>(sel)] == ActQuit)) {
+            if (confirmBox(tui_, "Quit", std::string("Close ") + kAppName + "?")) {
                 return false;
             }
         } else if (k.key == Key::Enter) {
@@ -225,18 +298,23 @@ bool App::home() {
                     workspace();
                     return true;
                 }
-            } else if (sel == 0) {
+            } else if (acts[static_cast<size_t>(sel)] == ActBrowse) {
                 if (chooseDatabase()) {
                     workspace();
                     return true;
                 }
-            } else if (sel == 1) {
+            } else if (acts[static_cast<size_t>(sel)] == ActConnect) {
+                if (connectServer()) {
+                    workspace();
+                    return true;
+                }
+            } else if (acts[static_cast<size_t>(sel)] == ActPath) {
                 const auto path = inputBox(tui_, "Open database", "File path (created if missing):", "data.sqlite");
                 if (path && !path->empty() && openPath(*path)) {
                     workspace();
                     return true;
                 }
-            } else if (db_.isOpen() || openPath(":memory:")) {
+            } else if (db_->isOpen() || openPath(":memory:")) {
                 workspace();
                 return true;
             }
@@ -261,7 +339,7 @@ void App::workspace() {
     while (true) {
         if (stale) {
             error.clear();
-            objects = db_.listObjects(error);
+            objects = db_->listObjects(error);
             shownName.clear();
             stale = false;
         }
@@ -274,14 +352,15 @@ void App::workspace() {
             info = Info{};
             if (!name.empty()) {
                 std::string err;
-                info.columns = db_.tableInfo(name, err);
-                info.sample = db_.execute("SELECT * FROM " + Database::quoteIdent(name) + " LIMIT 100", {}, 500);
-                info.count = db_.countRows(name, "", {});
+                info.columns = db_->tableInfo(name, err);
+                const Window win = selectWindow(*db_, "*", db_->table(name), "", "", 100, 0);
+                info.sample = db_->execute(win.sql, {}, 500, win.skip);
+                info.count = db_->countRows(name, "", {});
             }
         }
 
         tui_.begin();
-        tui_.titleBar("SQLite Manager", db_.path());
+        tui_.titleBar(kAppName, db_->path());
         const int sideW = std::clamp(tui_.cols() / 4, 22, 36);
         const Rect side{1, 0, tui_.rows() - 2, sideW};
         tui_.box(side, "Tables & views", theme::BorderFocus, theme::Base);
@@ -384,7 +463,7 @@ void App::workspace() {
             }
         } else if (k.is('s') && n) {
             if (isView) {
-                messageBox(tui_, name, db_.createSql(name));
+                messageBox(tui_, name, db_->createSql(name));
             } else {
                 editStructure(name);
                 stale = true;
@@ -392,7 +471,7 @@ void App::workspace() {
         } else if (k.key == Key::F2 && n && !isView) {
             const auto neu = inputBox(tui_, "Rename table", "New name:", name);
             std::string err;
-            if (neu && !neu->empty() && *neu != name && !db_.renameTable(name, *neu, err)) {
+            if (neu && !neu->empty() && *neu != name && !db_->renameTable(name, *neu, err)) {
                 messageBox(tui_, "Rename failed", err, true);
             }
             stale = true;
@@ -400,7 +479,7 @@ void App::workspace() {
             std::string err;
             if (confirmBox(tui_, "Drop table",
                            "Permanently delete table '" + name + "' and all of its rows?", true) &&
-                !db_.dropTable(name, err)) {
+                !db_->dropTable(name, err)) {
                 messageBox(tui_, "Drop failed", err, true);
             }
             stale = true;
@@ -413,7 +492,7 @@ void App::workspace() {
 void App::rowEditor(const std::string& table, const std::vector<std::string>& keys,
                     const std::vector<std::string>& pageColumns, const std::vector<Value>* row, bool inserting) {
     std::string err;
-    const std::vector<ColumnInfo> cols = db_.tableInfo(table, err);
+    const std::vector<ColumnInfo> cols = db_->tableInfo(table, err);
     const size_t offset = keys.size();
     if (cols.empty() || (row && (pageColumns.size() != offset + cols.size() || row->size() != pageColumns.size()))) {
         messageBox(tui_, "Row editor", err.empty() ? "The table changed; reload and try again." : err, true);
@@ -486,8 +565,8 @@ void App::rowEditor(const std::string& table, const std::vector<std::string>& ke
         if (!inserting && names.empty()) {
             return {};
         }
-        const QueryResult r = inserting ? db_.insertRow(table, names, values)
-                                        : db_.updateRow(table, names, values, keys, keyValues);
+        const QueryResult r = inserting ? db_->insertRow(table, names, values)
+                                        : db_->updateRow(table, names, values, keys, keyValues);
         if (!r.ok) {
             return r.error;
         }
@@ -524,29 +603,31 @@ void App::browseRows(const std::string& table) {
     auto selectList = [&]() {
         std::string out;
         for (const auto& k : keys) {
-            // Unquoted rowid aliases, quoted primary-key columns.
-            const bool alias = k == "rowid" || k == "_rowid_" || k == "oid";
-            out += (out.empty() ? "" : ", ") + (alias ? k : Database::quoteIdent(k));
+            out += (out.empty() ? "" : ", ") + db_->keyExpr(k);
         }
         for (const auto& c : cols) {
-            out += (out.empty() ? "" : ", ") + Database::quoteIdent(c.name);
+            out += (out.empty() ? "" : ", ") + db_->quote(c.name);
         }
         return out;
     };
+    // The chosen sort, else the key, so that paging walks the rows in a fixed order.
     auto orderBy = [&]() {
         if (sortCol >= 0 && sortCol < static_cast<int>(cols.size())) {
-            return " ORDER BY " + Database::quoteIdent(cols[static_cast<size_t>(sortCol)].name) +
-                   (sortDesc ? " DESC" : " ASC");
+            return db_->quote(cols[static_cast<size_t>(sortCol)].name) + (sortDesc ? " DESC" : " ASC");
         }
-        return std::string();
+        std::string out;
+        for (const auto& k : keys) {
+            out += (out.empty() ? "" : ", ") + db_->keyExpr(k);
+        }
+        return out;
     };
 
     while (true) {
         if (stale) {
             stale = false;
             error.clear();
-            cols = db_.tableInfo(table, error);
-            keys = db_.keyColumns(table);
+            cols = db_->tableInfo(table, error);
+            keys = db_->keyColumns(table);
             if (cols.empty()) {
                 messageBox(tui_, table, error.empty() ? "The table no longer exists." : error, true);
                 return;
@@ -563,22 +644,18 @@ void App::browseRows(const std::string& table) {
                     }
                 }
                 if (found) {
-                    whereSql = condition(Database::quoteIdent(filterColumn), filterOp, filterValue, filterValue2,
+                    whereSql = condition(db_->quote(filterColumn), filterOp, filterValue, filterValue2,
                                          numeric, &binds);
                 } else {
                     filterColumn.clear();
                 }
             }
-            total = db_.countRows(table, whereSql, binds);
+            total = db_->countRows(table, whereSql, binds);
             if (total >= 0 && offset >= total) {
                 offset = total == 0 ? 0 : static_cast<int>((total - 1) / kPageSize) * kPageSize;
             }
-            std::string sql = "SELECT " + selectList() + " FROM " + Database::quoteIdent(table);
-            if (!whereSql.empty()) {
-                sql += " WHERE " + whereSql;
-            }
-            sql += orderBy() + " LIMIT " + std::to_string(kPageSize) + " OFFSET " + std::to_string(offset);
-            const QueryResult page = db_.execute(sql, binds);
+            const Window win = selectWindow(*db_, selectList(), db_->table(table), whereSql, orderBy(), kPageSize, offset);
+            const QueryResult page = db_->execute(win.sql, binds, 0, win.skip);
             raw = page.rows;
             error = page.error;
             names = keys;
@@ -597,7 +674,7 @@ void App::browseRows(const std::string& table) {
         const int nCols = static_cast<int>(shownNames.size());
 
         tui_.begin();
-        tui_.titleBar(table, db_.path());
+        tui_.titleBar(table, db_->path());
         std::string info = filterColumn.empty()
                                ? std::string("No filter")
                                : "Filter: " + filterColumn + " " + filterOp +
@@ -670,11 +747,12 @@ void App::browseRows(const std::string& table) {
                 }
             }
         } else if (k.is('x')) {
-            std::string sql = "SELECT * FROM " + Database::quoteIdent(table);
+            std::string sql = "SELECT * FROM " + db_->table(table);
             if (!whereSql.empty()) {
                 sql += " WHERE " + whereSql;
             }
-            exportCsv(table + ".csv", sql + orderBy(), binds);
+            const std::string order = orderBy();
+            exportCsv(table + ".csv", sql + (order.empty() ? "" : " ORDER BY " + order), binds);
         } else if (k.is('i') && !readOnly) {
             rowEditor(table, keys, names, nullptr, true);
             stale = true;
@@ -706,7 +784,7 @@ void App::browseRows(const std::string& table) {
             const Value v = col.numeric() || wasNumber ? Value::guess(*text) : Value::text(*text);
             const auto& line = raw[static_cast<size_t>(grid.row)];
             const std::vector<Value> keyValues(line.begin(), line.begin() + static_cast<std::ptrdiff_t>(keys.size()));
-            const QueryResult r = db_.updateRow(table, {col.name}, {v}, keys, keyValues);
+            const QueryResult r = db_->updateRow(table, {col.name}, {v}, keys, keyValues);
             if (!r.ok) {
                 messageBox(tui_, "Update failed", r.error, true);
             }
@@ -721,7 +799,7 @@ void App::browseRows(const std::string& table) {
             if (confirmBox(tui_, "Delete row", summary, true)) {
                 const std::vector<Value> keyValues(line.begin(),
                                                    line.begin() + static_cast<std::ptrdiff_t>(keys.size()));
-                const QueryResult r = db_.deleteRow(table, keys, keyValues);
+                const QueryResult r = db_->deleteRow(table, keys, keyValues);
                 if (!r.ok) {
                     messageBox(tui_, "Delete failed", r.error, true);
                 }
@@ -736,7 +814,7 @@ bool App::askColumn(TableCreateColumn& col, bool forNewTable) {
     if (!name || name->empty()) {
         return false;
     }
-    if (!Database::validIdent(*name)) {
+    if (!Db::validIdent(*name)) {
         messageBox(tui_, "Invalid name", "Use letters, digits and _, starting with a letter or _.", true);
         return false;
     }
@@ -809,7 +887,7 @@ void App::createTableWizard() {
             }
         } else if (sel == add + 1) {
             std::string err;
-            if (db_.createTable(*name, cols, err)) {
+            if (db_->createTable(*name, cols, err)) {
                 return;
             }
             messageBox(tui_, "Create failed", err, true);
@@ -823,7 +901,7 @@ void App::editStructure(const std::string& table) {
     int sel = 0;
     while (true) {
         std::string err;
-        const std::vector<ColumnInfo> cols = db_.tableInfo(table, err);
+        const std::vector<ColumnInfo> cols = db_->tableInfo(table, err);
         if (cols.empty()) {
             messageBox(tui_, "Structure", err.empty() ? "No columns" : err, true);
             return;
@@ -842,22 +920,22 @@ void App::editStructure(const std::string& table) {
         }
         if (sel == add) {
             TableCreateColumn col;
-            if (askColumn(col, false) && !db_.addColumn(table, col, err)) {
+            if (askColumn(col, false) && !db_->addColumn(table, col, err)) {
                 messageBox(tui_, "Add column failed", err, true);
             }
         } else if (sel == add + 1) {
-            messageBox(tui_, table, db_.createSql(table));
+            messageBox(tui_, table, db_->createSql(table));
         } else {
             const std::string column = cols[static_cast<size_t>(sel)].name;
             const int act = popupMenu(tui_, "Column " + column, {"Rename column", "Drop column"});
             if (act == 0) {
                 const auto neu = inputBox(tui_, "Rename column", "New name:", column);
-                if (neu && !neu->empty() && *neu != column && !db_.renameColumn(table, column, *neu, err)) {
+                if (neu && !neu->empty() && *neu != column && !db_->renameColumn(table, column, *neu, err)) {
                     messageBox(tui_, "Rename failed", err, true);
                 }
             } else if (act == 1 &&
                        confirmBox(tui_, "Drop column", "Delete column '" + column + "' and its data?", true)) {
-                if (!db_.dropColumn(table, column, err)) {
+                if (!db_->dropColumn(table, column, err)) {
                     messageBox(tui_, "Drop failed", err, true);
                 }
             }
@@ -866,7 +944,7 @@ void App::editStructure(const std::string& table) {
 }
 
 void App::queryBuilder() {
-    const auto sql = runQueryBuilder(tui_, db_, query_);
+    const auto sql = runQueryBuilder(tui_, *db_, query_);
     if (sql) {
         sqlConsole(*sql);
     }
@@ -885,7 +963,7 @@ void App::sqlConsole(const std::string& initial) {
 
     while (true) {
         tui_.begin();
-        tui_.titleBar("SQL console", db_.path());
+        tui_.titleBar("SQL console", db_->path());
         const int editH = std::clamp((tui_.rows() - 2) * 2 / 5, 5, 16);
         const Rect top{1, 0, editH, tui_.cols()};
         tui_.box(top, "SQL", inResults ? theme::Border : theme::BorderFocus, theme::Panel);
@@ -906,14 +984,14 @@ void App::sqlConsole(const std::string& initial) {
             return;
         }
         if (k.key == Key::F5 || k.isCtrl('r')) {
-            result = db_.runScript(editor.text);
+            result = db_->runScript(editor.text);
             grid.reset();
             failed = !result.ok;
             if (failed) {
                 status = result.error;
             } else if (!result.columns.empty()) {
                 status = std::to_string(result.rows.size()) + " row(s)" +
-                         (result.truncated ? " (only the first " + std::to_string(Database::kMaxRows) + ")" : "");
+                         (result.truncated ? " (only the first " + std::to_string(Db::kMaxRows) + ")" : "");
             } else {
                 status = "OK - " + std::to_string(result.changes) + " row(s) changed";
             }
@@ -950,21 +1028,21 @@ void App::sqlConsole(const std::string& initial) {
 }
 
 void App::exportCsv(const std::string& suggestedName, const std::string& sql, const std::vector<Value>& binds) {
-    const std::string dir = fs::path(db_.path()).parent_path().string();
+    const std::string dir = fs::path(db_->path()).parent_path().string();
     const auto path = inputBox(tui_, "Export to CSV", "File path:",
                                dir.empty() ? suggestedName : dir + "/" + suggestedName);
     if (!path || path->empty()) {
         return;
     }
     std::error_code ec;
-    if (fs::equivalent(*path, db_.path(), ec)) {
+    if (fs::equivalent(*path, db_->path(), ec)) {
         messageBox(tui_, "Export", "That is the open database. Choose another file.", true);
         return;
     }
     if (fs::exists(*path, ec) && !confirmBox(tui_, "Overwrite", *path + " exists. Replace it?", true)) {
         return;
     }
-    const QueryResult r = db_.execute(sql, binds);
+    const QueryResult r = db_->execute(sql, binds);
     if (!r.ok) {
         messageBox(tui_, "Export failed", r.error, true);
         return;
@@ -987,5 +1065,5 @@ void App::exportCsv(const std::string& suggestedName, const std::string& sql, co
     }
     messageBox(tui_, "Exported",
                std::to_string(r.rows.size()) + " row(s) written to " + *path +
-                   (r.truncated ? "\nOnly the first " + std::to_string(Database::kMaxRows) + " rows were exported." : ""));
+                   (r.truncated ? "\nOnly the first " + std::to_string(Db::kMaxRows) + " rows were exported." : ""));
 }

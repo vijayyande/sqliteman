@@ -47,7 +47,7 @@ int popupMenu(Tui& t, const std::string& title, const std::vector<std::string>& 
 bool confirmBox(Tui& t, const std::string& title, const std::string& message, bool danger = false);
 void messageBox(Tui& t, const std::string& title, const std::string& text, bool error = false);
 std::optional<std::string> inputBox(Tui& t, const std::string& title, const std::string& label,
-                                    const std::string& initial = {});
+                                    const std::string& initial = {}, bool secret = false);
 std::optional<std::string> editorBox(Tui& t, const std::string& title, const std::string& initial);
 
 // ---- row editor dialog ----------------------------------------------------

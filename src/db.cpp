@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cerrno>
+#include <filesystem>
 #include <sstream>
 
 namespace {
@@ -38,14 +39,6 @@ int bindValue(sqlite3_stmt* stmt, int index, const Value& v) {
         break;
     }
     return sqlite3_bind_text(stmt, index, v.data.data(), static_cast<int>(v.data.size()), SQLITE_TRANSIENT);
-}
-
-std::string whereKeys(const std::vector<std::string>& keys) {
-    std::string out;
-    for (const auto& k : keys) {
-        out += (out.empty() ? "" : " AND ") + Database::quoteIdent(k) + " IS ?";
-    }
-    return out;
 }
 
 struct Deadline {
@@ -135,15 +128,32 @@ std::string Value::literal() const {
 }
 
 bool ColumnInfo::numeric() const {
-    const std::string t = upper(type);
-    auto has = [&](const char* part) { return t.find(part) != std::string::npos; };
-    if (has("INT")) {
-        return true;
-    }
-    if (t.empty() || has("CHAR") || has("CLOB") || has("TEXT") || has("BLOB") || has("DATE") || has("TIME")) {
+    static const char* const words[] = {
+        "INT",     "INTEGER", "TINYINT", "SMALLINT", "MEDIUMINT", "BIGINT", "INT2",   "INT4",   "INT8",
+        "SERIAL",  "BIGSERIAL", "SMALLSERIAL", "REAL", "FLOAT",  "FLOAT4", "FLOAT8", "DOUBLE", "DEC",
+        "DECIMAL", "NUMERIC", "NUMBER",  "MONEY",    "SMALLMONEY", "UNSIGNED", "LONG", "BINARY_DOUBLE",
+        "BINARY_FLOAT", "COUNTER", "CURRENCY", "BYTE", "SINGLE"};
+    std::string word;
+    auto matches = [&]() {
+        for (const char* w : words) {
+            if (word == w) {
+                return true;
+            }
+        }
         return false;
+    };
+    const std::string t = upper(type) + " ";
+    for (const char c : t) {
+        if (std::isalnum(static_cast<unsigned char>(c)) || c == '_') {
+            word += c;
+        } else {
+            if (matches()) {
+                return true;
+            }
+            word.clear();
+        }
     }
-    return true;
+    return false;
 }
 
 // ---- Database ---------------------------------------------------------------
@@ -181,6 +191,10 @@ void Database::close() {
     path_.clear();
 }
 
+std::string Db::quote(const std::string& ident) const {
+    return Database::quoteIdent(ident);
+}
+
 std::string Database::quoteIdent(const std::string& ident) {
     std::string out = "\"";
     for (char c : ident) {
@@ -192,7 +206,7 @@ std::string Database::quoteIdent(const std::string& ident) {
     return out + "\"";
 }
 
-bool Database::validIdent(const std::string& ident) {
+bool Db::validIdent(const std::string& ident) {
     if (ident.empty() || ident.size() > 128) {
         return false;
     }
@@ -202,6 +216,15 @@ bool Database::validIdent(const std::string& ident) {
     return std::all_of(ident.begin(), ident.end(), [](char c) {
         return std::isalnum(static_cast<unsigned char>(c)) || c == '_';
     });
+}
+
+std::string Database::name() const {
+    return path_ == ":memory:" ? path_ : std::filesystem::path(path_).filename().string();
+}
+
+std::string Database::keyExpr(const std::string& key) const {
+    // Not quoted: a quoted unknown name would silently become a string.
+    return key == "rowid" || key == "_rowid_" || key == "oid" ? key : quote(key);
 }
 
 std::vector<DbObject> Database::listObjects(std::string& error) const {
@@ -259,16 +282,6 @@ std::vector<ForeignKey> Database::foreignKeys(const std::string& table) const {
 std::string Database::createSql(const std::string& name) const {
     const QueryResult r = execute("SELECT sql FROM sqlite_master WHERE name=?", {Value::text(name)});
     return r.ok && !r.rows.empty() ? r.rows[0][0].data : std::string();
-}
-
-std::int64_t Database::countRows(const std::string& table, const std::string& whereSql,
-                                 const std::vector<Value>& binds) const {
-    std::string sql = "SELECT count(*) FROM " + quoteIdent(table);
-    if (!whereSql.empty()) {
-        sql += " WHERE " + whereSql;
-    }
-    const QueryResult r = execute(sql, binds, 1500);
-    return r.ok && !r.rows.empty() ? std::strtoll(r.rows[0][0].data.c_str(), nullptr, 10) : -1;
 }
 
 std::vector<std::string> Database::keyColumns(const std::string& table) const {
@@ -403,16 +416,26 @@ bool Database::renameColumn(const std::string& table, const std::string& from, c
                error);
 }
 
-QueryResult Database::insertRow(const std::string& table, const std::vector<std::string>& columns,
-                                const std::vector<Value>& values) {
-    std::string sql = "INSERT INTO " + quoteIdent(table);
+std::int64_t Db::countRows(const std::string& tbl, const std::string& whereSql,
+                           const std::vector<Value>& binds) const {
+    std::string sql = "SELECT count(*) FROM " + table(tbl);
+    if (!whereSql.empty()) {
+        sql += " WHERE " + whereSql;
+    }
+    const QueryResult r = execute(sql, binds, 1500);
+    return r.ok && !r.rows.empty() ? std::strtoll(r.rows[0][0].data.c_str(), nullptr, 10) : -1;
+}
+
+QueryResult Db::insertRow(const std::string& tbl, const std::vector<std::string>& columns,
+                          const std::vector<Value>& values) {
+    std::string sql = "INSERT INTO " + table(tbl);
     if (columns.empty()) {
         sql += " DEFAULT VALUES";
     } else {
         std::string names;
         std::string marks;
         for (const auto& c : columns) {
-            names += (names.empty() ? "" : ", ") + quoteIdent(c);
+            names += (names.empty() ? "" : ", ") + quote(c);
             marks += marks.empty() ? "?" : ", ?";
         }
         sql += " (" + names + ") VALUES (" + marks + ")";
@@ -420,9 +443,9 @@ QueryResult Database::insertRow(const std::string& table, const std::vector<std:
     return execute(sql, values);
 }
 
-QueryResult Database::updateRow(const std::string& table, const std::vector<std::string>& columns,
-                                const std::vector<Value>& values, const std::vector<std::string>& keys,
-                                const std::vector<Value>& keyValues) {
+QueryResult Db::updateRow(const std::string& tbl, const std::vector<std::string>& columns,
+                          const std::vector<Value>& values, const std::vector<std::string>& keys,
+                          const std::vector<Value>& keyValues) {
     if (columns.empty() || keys.empty()) {
         QueryResult fail;
         fail.error = "Nothing to update";
@@ -430,24 +453,59 @@ QueryResult Database::updateRow(const std::string& table, const std::vector<std:
     }
     std::string set;
     for (const auto& c : columns) {
-        set += (set.empty() ? "" : ", ") + quoteIdent(c) + "=?";
+        set += (set.empty() ? "" : ", ") + quote(c) + "=?";
+    }
+    std::string where;
+    for (const auto& k : keys) {
+        where += (where.empty() ? "" : " AND ") + keyEquals(k);
     }
     std::vector<Value> binds = values;
     binds.insert(binds.end(), keyValues.begin(), keyValues.end());
-    return execute("UPDATE " + quoteIdent(table) + " SET " + set + " WHERE " + whereKeys(keys), binds);
+    return execute("UPDATE " + table(tbl) + " SET " + set + " WHERE " + where, binds);
 }
 
-QueryResult Database::deleteRow(const std::string& table, const std::vector<std::string>& keys,
-                                const std::vector<Value>& keyValues) {
+QueryResult Db::deleteRow(const std::string& tbl, const std::vector<std::string>& keys,
+                          const std::vector<Value>& keyValues) {
     if (keys.empty()) {
         QueryResult fail;
         fail.error = "No key to identify the row";
         return fail;
     }
-    return execute("DELETE FROM " + quoteIdent(table) + " WHERE " + whereKeys(keys), keyValues);
+    std::string where;
+    for (const auto& k : keys) {
+        where += (where.empty() ? "" : " AND ") + keyEquals(k);
+    }
+    return execute("DELETE FROM " + table(tbl) + " WHERE " + where, keyValues);
 }
 
-void Database::stepAll(sqlite3_stmt* stmt, QueryResult& result) const {
+Window selectWindow(const Db& db, const std::string& columns, const std::string& from,
+                    const std::string& where, const std::string& order, int limit, int offset) {
+    Window w;
+    std::string tail;
+    if (!where.empty()) {
+        tail += " WHERE " + where;
+    }
+    if (!order.empty()) {
+        tail += " ORDER BY " + order;
+    }
+    const std::string rest = " FROM " + from + tail;
+    switch (db.limitStyle()) {
+    case LimitStyle::LimitOffset:
+        w.sql = "SELECT " + columns + rest + " LIMIT " + std::to_string(limit) + " OFFSET " + std::to_string(offset);
+        break;
+    case LimitStyle::Top:
+        w.sql = "SELECT TOP " + std::to_string(offset + limit) + " " + columns + rest;
+        w.skip = static_cast<size_t>(offset);
+        break;
+    case LimitStyle::FetchFirst:
+        w.sql = "SELECT " + columns + rest + " FETCH FIRST " + std::to_string(offset + limit) + " ROWS ONLY";
+        w.skip = static_cast<size_t>(offset);
+        break;
+    }
+    return w;
+}
+
+void Database::stepAll(sqlite3_stmt* stmt, QueryResult& result, size_t skip) const {
     const int nCols = sqlite3_column_count(stmt);
     result.columns.clear();
     result.rows.clear();
@@ -460,6 +518,10 @@ void Database::stepAll(sqlite3_stmt* stmt, QueryResult& result) const {
     while (true) {
         const int step = sqlite3_step(stmt);
         if (step == SQLITE_ROW) {
+            if (skip > 0) {
+                --skip;
+                continue;
+            }
             // Writing statements (RETURNING) must run to completion.
             if (result.rows.size() >= kMaxRows) {
                 result.truncated = true;
@@ -504,7 +566,8 @@ void Database::stepAll(sqlite3_stmt* stmt, QueryResult& result) const {
     result.lastInsertId = sqlite3_last_insert_rowid(db_);
 }
 
-QueryResult Database::execute(const std::string& sql, const std::vector<Value>& binds, int budgetMs) const {
+QueryResult Database::execute(const std::string& sql, const std::vector<Value>& binds, int budgetMs,
+                              size_t skip) const {
     QueryResult result;
     if (!db_) {
         result.error = "No database is open";
@@ -532,7 +595,7 @@ QueryResult Database::execute(const std::string& sql, const std::vector<Value>& 
     if (budgetMs > 0) {
         sqlite3_progress_handler(db_, 10000, onProgress, &deadline);
     }
-    stepAll(stmt, result);
+    stepAll(stmt, result, skip);
     if (budgetMs > 0) {
         sqlite3_progress_handler(db_, 0, nullptr, nullptr);
     }
@@ -563,7 +626,7 @@ QueryResult Database::runScript(const std::string& sql) const {
             continue;  // blank space or a comment
         }
         result.ok = false;
-        stepAll(stmt, result);
+        stepAll(stmt, result, 0);
         sqlite3_finalize(stmt);
         if (!result.ok) {
             return result;

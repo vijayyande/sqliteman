@@ -5,6 +5,7 @@
 #include "tui.h"
 #include "widgets.h"
 
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -15,6 +16,10 @@ public:
 
 private:
     bool openPath(const std::string& path);
+    bool adopt(std::unique_ptr<Db> db, const std::string& recentEntry);
+    bool connectServer();
+    bool openConnection(const std::string& connectionString);
+    std::vector<std::string> recentEntries() const;
     bool chooseDatabase();
     bool home();       // false means quit
     void workspace();  // returns when the user goes back to the home screen
@@ -29,7 +34,7 @@ private:
     void exportCsv(const std::string& suggestedName, const std::string& sql, const std::vector<Value>& binds);
 
     Tui tui_;
-    Database db_;
+    std::unique_ptr<Db> db_ = std::make_unique<Database>();
     Query query_;
     std::string pendingPath_;
     std::string console_;

@@ -15,6 +15,11 @@ mkdir -p "$out" "$work"
         cmake --build "$work" -j"$(nproc)" &&
         (cd "$work" && ./sqliteman --self-test) &&
         cp "$work/sqliteman" "$out/sqliteman" &&
+        { if [ -x "$work/dbman" ]; then
+              (cd "$work" && ./dbman --self-test && ./dbman --self-test-odbc) && cp "$work/dbman" "$out/dbman"
+          else
+              echo "dbman not built (install unixodbc-dev to build it)"
+          fi; } &&
         echo BUILD-OK
 } 2>&1 | tee "$out/build.log"
 grep -qx BUILD-OK "$out/build.log"

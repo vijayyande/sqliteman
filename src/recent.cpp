@@ -1,6 +1,7 @@
 #include "recent.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -61,11 +62,11 @@ std::vector<std::string> load() {
     return out;
 }
 
-void add(const std::string& path) {
-    std::error_code ec;
-    const std::string full = fs::absolute(path, ec).lexically_normal().string();
+namespace {
+
+void addEntry(const std::string& full) {
     // A line break would split the entry in two.
-    if (ec || full.empty() || full.find_first_of("\r\n") != std::string::npos) {
+    if (full.empty() || full.find_first_of("\r\n") != std::string::npos) {
         return;
     }
     std::vector<std::string> entries = load();
@@ -75,6 +76,85 @@ void add(const std::string& path) {
         entries.resize(kMaxEntries);
     }
     save(entries);
+}
+
+}  // namespace
+
+void add(const std::string& path) {
+    std::error_code ec;
+    const std::string full = fs::absolute(path, ec).lexically_normal().string();
+    if (!ec) {
+        addEntry(full);
+    }
+}
+
+void addConnection(const std::string& connectionString) {
+    addEntry("odbc:" + connectionString);
+}
+
+bool isConnection(const std::string& entry) {
+    return entry.rfind("odbc:", 0) == 0;
+}
+
+std::string connectionString(const std::string& entry) {
+    return isConnection(entry) ? entry.substr(5) : std::string();
+}
+
+std::string connectionLabel(const std::string& text) {
+    std::string driver;
+    std::string dsn;
+    std::string server;
+    std::string database;
+    size_t i = 0;
+    while (i < text.size()) {
+        const size_t eq = text.find('=', i);
+        if (eq == std::string::npos) {
+            break;
+        }
+        std::string key = text.substr(i, eq - i);
+        size_t end = eq + 1;
+        std::string value;
+        if (end < text.size() && text[end] == '{') {
+            const size_t close = text.find('}', end);
+            value = text.substr(end + 1, close == std::string::npos ? std::string::npos : close - end - 1);
+            end = close == std::string::npos ? text.size() : close + 1;
+            end = text.find(';', end);
+        } else {
+            end = text.find(';', end);
+            value = text.substr(eq + 1, end == std::string::npos ? std::string::npos : end - eq - 1);
+        }
+        i = end == std::string::npos ? text.size() : end + 1;
+        for (char& c : key) {
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        }
+        key.erase(0, key.find_first_not_of(' '));
+        if (key == "driver") {
+            driver = value;
+        } else if (key == "dsn") {
+            dsn = value;
+        } else if (key == "server" || key == "host" || key == "data source") {
+            server = value;
+        } else if (key == "database" || key == "dbq" || key == "initial catalog") {
+            database = value;
+        }
+    }
+    // "Microsoft Access Driver (*.mdb, *.accdb)" reads better without the file masks.
+    const size_t mask = driver.find(" (*");
+    if (mask != std::string::npos) {
+        driver.erase(mask);
+    }
+    // A file is named by its last part only.
+    const size_t cut = database.find_last_of("/\\");
+    if (cut != std::string::npos && cut + 1 < database.size()) {
+        database.erase(0, cut + 1);
+    }
+    std::string out = dsn.empty() ? driver : dsn;
+    for (const std::string* part : {&server, &database}) {
+        if (!part->empty()) {
+            out += (out.empty() ? "" : " · ") + *part;
+        }
+    }
+    return out.empty() ? text : out;
 }
 
 void remove(const std::string& path) {

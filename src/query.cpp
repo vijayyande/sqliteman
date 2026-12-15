@@ -12,11 +12,13 @@ std::string placeholder(const Value& v, std::vector<Value>* binds) {
     return "?";
 }
 
-std::string likeEscape(const std::string& s) {
+// '!' is the escape character because backslash means different things to different databases.
+std::string likeEscape(const std::string& s, bool& escaped) {
     std::string out;
     for (const char c : s) {
-        if (c == '%' || c == '_' || c == '\\') {
-            out += '\\';
+        if (c == '%' || c == '_' || c == '!') {
+            out += '!';
+            escaped = true;
         }
         out += c;
     }
@@ -69,8 +71,10 @@ std::string condition(const std::string& expr, const std::string& op, const std:
     if (op == "contains" || op == "starts with" || op == "ends with") {
         const std::string head = op == "starts with" ? "" : "%";
         const std::string tail = op == "ends with" ? "" : "%";
-        const std::string p = placeholder(Value::text(head + likeEscape(value) + tail), binds);
-        return expr + " LIKE " + p + " ESCAPE '\\'";
+        bool escaped = false;
+        const std::string pattern = head + likeEscape(value, escaped) + tail;
+        // Some databases reject ESCAPE, so it is only written when needed.
+        return expr + " LIKE " + placeholder(Value::text(pattern), binds) + (escaped ? " ESCAPE '!'" : "");
     }
     if (op == "LIKE" || op == "NOT LIKE") {
         return expr + " " + op + " " + placeholder(Value::text(value), binds);
@@ -154,12 +158,12 @@ int Query::findField(int table, const std::string& column) const {
     return -1;
 }
 
-std::string Query::sql(std::vector<Value>* binds, int limitCap) const {
+std::string Query::sql(const Db& db, std::vector<Value>* binds, int limitCap) const {
     if (tables.empty()) {
         return {};
     }
     auto ref = [&](int table, const std::string& column) {
-        return Database::quoteIdent(tables[static_cast<size_t>(table)].alias) + "." + Database::quoteIdent(column);
+        return db.quote(tables[static_cast<size_t>(table)].alias) + "." + db.quote(column);
     };
     auto expr = [&](int table, const std::string& column, Agg agg) {
         return agg == Agg::None ? ref(table, column) : std::string(aggName(agg)) + "(" + ref(table, column) + ")";
@@ -174,19 +178,26 @@ std::string Query::sql(std::vector<Value>* binds, int limitCap) const {
         std::string item = expr(f.table, f.column, f.agg);
         if (f.agg != Agg::None) {
             grouped = true;
-            item += " AS " + Database::quoteIdent(std::string(aggName(f.agg)) + "(" + f.column + ")");
+            item += " AS " + db.quote(std::string(aggName(f.agg)) + "_" + f.column);
         }
         select += (select.empty() ? "" : ",\n       ") + item;
     }
 
+    int lim = limit;
+    if (limitCap > 0) {
+        lim = lim > 0 ? std::min(lim, limitCap) : limitCap;
+    }
     std::string out = distinct ? "SELECT DISTINCT " : "SELECT ";
+    if (lim > 0 && db.limitStyle() == LimitStyle::Top) {
+        out += "TOP " + std::to_string(lim) + " ";
+    }
     out += select.empty() ? "*" : select;
 
     for (size_t i = 0; i < tables.size(); ++i) {
         const QTable& t = tables[i];
-        std::string source = Database::quoteIdent(t.name);
+        std::string source = db.table(t.name);
         if (t.alias != t.name) {
-            source += " AS " + Database::quoteIdent(t.alias);
+            source += " AS " + db.quote(t.alias);
         }
         if (i == 0) {
             out += "\nFROM " + source;
@@ -261,12 +272,10 @@ std::string Query::sql(std::vector<Value>* binds, int limitCap) const {
     if (!order.empty()) {
         out += "\nORDER BY " + order;
     }
-    int lim = limit;
-    if (limitCap > 0) {
-        lim = lim > 0 ? std::min(lim, limitCap) : limitCap;
-    }
-    if (lim > 0) {
+    if (lim > 0 && db.limitStyle() == LimitStyle::LimitOffset) {
         out += "\nLIMIT " + std::to_string(lim);
+    } else if (lim > 0 && db.limitStyle() == LimitStyle::FetchFirst) {
+        out += "\nFETCH FIRST " + std::to_string(lim) + " ROWS ONLY";
     }
     return out;
 }

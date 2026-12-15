@@ -52,7 +52,7 @@ struct Query {
 
     // With binds, values become ? placeholders. Without, they are written as
     // literals for display and for the SQL console.
-    std::string sql(std::vector<Value>* binds, int limitCap = 0) const;
+    std::string sql(const Db& db, std::vector<Value>* binds, int limitCap = 0) const;
 };
 
 const std::vector<std::string>& filterOperators();

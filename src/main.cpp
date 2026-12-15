@@ -1,5 +1,6 @@
 #include "app.h"
 #include "db.h"
+#include "flavor.h"
 #include "query.h"
 
 #ifdef _WIN32
@@ -11,6 +12,10 @@
 #include <cstdio>
 #include <iostream>
 #include <string>
+
+#ifdef SQLMAN_ODBC
+int odbcSelfTest();
+#endif
 
 namespace {
 
@@ -36,9 +41,9 @@ int selfTest() {
     {
         Database db;
         check(db.open(path, err), "open");
-        TableCreateColumn id{"id", "INTEGER", true, false, false, {}};
-        TableCreateColumn name{"name", "TEXT", false, true, false, {}};
-        TableCreateColumn age{"age", "INTEGER", false, false, false, "7"};
+        TableCreateColumn id{"id", "INTEGER", true, false, false, false, {}};
+        TableCreateColumn name{"name", "TEXT", false, true, false, false, {}};
+        TableCreateColumn age{"age", "INTEGER", false, false, false, false, "7"};
         check(db.createTable("people", {id, name, age}, err), "create table");
 
         const auto keys = db.keyColumns("people");
@@ -75,11 +80,11 @@ int selfTest() {
         filter.orBefore = true;
         q.filters.push_back(filter);
         std::vector<Value> binds;
-        std::string sql = q.sql(&binds);
+        std::string sql = q.sql(db, &binds);
         r = db.execute(sql, binds);
         err = r.error;
         check(r.ok && r.rows.size() == 1 && r.rows[0][0].data == "Grace", "builder filters");
-        check(db.execute(q.sql(nullptr)).ok, "builder literal SQL");
+        check(db.execute(q.sql(db, nullptr)).ok, "builder literal SQL");
 
         q.filters.clear();
         q.fields[0].agg = Agg::Count;
@@ -90,7 +95,7 @@ int selfTest() {
         filter.value = "1";
         q.filters.push_back(filter);
         binds.clear();
-        sql = q.sql(&binds);
+        sql = q.sql(db, &binds);
         r = db.execute(sql, binds);
         err = r.error;
         check(r.ok && r.rows.size() == 1 && r.rows[0][0].data == "2", "builder aggregate");
@@ -117,19 +122,38 @@ int main(int argc, char** argv) {
     if (argc >= 2) {
         const std::string arg = argv[1];
         if (arg == "-h" || arg == "--help") {
+#ifdef SQLMAN_ODBC
+            std::cout << "dbman - console database manager (SQLite and anything with an ODBC driver)\n"
+                         "Usage: dbman [database.sqlite]\n"
+                         "       dbman \"Driver={...};Server=...;Database=...\"   (an ODBC connection string)\n"
+                         "       dbman --self-test | --self-test-odbc\n\n"
+                         "Passwords are asked for and never stored. Arrow keys navigate. Esc goes back.\n";
+#else
             std::cout << "sqliteman - console SQLite manager\n"
                          "Usage: sqliteman [database.sqlite]\n"
                          "       sqliteman --self-test\n\n"
                          "Arrow keys navigate. Esc goes back.\n";
+#endif
             return 0;
         }
+#ifdef SQLMAN_ODBC
+        if (arg == "--self-test-odbc") {
+            return odbcSelfTest();
+        }
+#endif
         if (arg == "--self-test") {
             return selfTest();
         }
         path = arg;
+#ifdef SQLMAN_ODBC
+        // An ODBC connection string is recognised by its KEY=value pairs.
+        if (arg.find('=') != std::string::npos && arg.find(';') != std::string::npos) {
+            path = "odbc:" + arg;
+        }
+#endif
     }
     if (!interactive()) {
-        std::cerr << "sqliteman needs an interactive terminal (or --self-test / --help).\n";
+        std::cerr << kAppName << " needs an interactive terminal (or --self-test / --help).\n";
         return 1;
     }
     App app(path);
