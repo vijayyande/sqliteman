@@ -1,264 +1,91 @@
 # sqliteman
 
-Console SQLite manager with keyboard-driven menus. Open or create a database, design tables, browse and edit rows in a scrolling form, build `SELECT` queries visually, or run SQL by hand.
-
-It needs a real terminal (TTY). Arrow keys, Enter, and Esc are the main controls.
+A full-screen SQLite manager for the terminal, for Windows 10+ and Linux. Browse for database files, edit rows in dialogs, and build queries visually.
 
 ## Features
 
-- Open an existing SQLite file, or create one if the path does not exist
-- List, create, rename, and drop tables
-- Edit table structure: add, rename, and drop columns
-- Browse rows in a paged grid (scroll columns when the table is wide)
-- Insert and edit rows in a single scrolling form that shows every column
-- Delete a highlighted row (with confirmation)
-- Visual query builder: columns, `WHERE`, `ORDER BY`, `LIMIT`, SQL preview, run
-- SQL console for arbitrary statements
-- Bound parameters for row changes and query-builder filters (values are not concatenated into SQL)
-
-<img width="1155" height="660" alt="image" src="https://github.com/user-attachments/assets/ead7fe24-7a20-4285-a134-1a9e1457d0a5" />
-
-<img width="1157" height="665" alt="image" src="https://github.com/user-attachments/assets/6ca101cf-948b-466c-aad7-204f8b043413" />
-
-
-
-## Requirements
-
-- Linux (or another Unix-like system) with an interactive terminal
-- CMake 3.16 or newer
-- A C++17 compiler (GCC or Clang)
-- SQLite 3 development library (`libsqlite3-dev`)
-
-On Debian/Ubuntu:
-
-```bash
-sudo apt install build-essential cmake libsqlite3-dev
-```
-
-The UI uses ANSI colors and UTF-8 box drawing. Use a UTF-8 locale (`LANG` ending in `UTF-8`) and a terminal that supports color.
+- **File browser** with sizes, dates, type-to-search, hidden-file and databases-only filters, drive switching on Windows, and a preview of the tables inside a database
+- **Workspace** with a table/view list, structure panel and live data preview
+- **Data grid** with sorting, filtering, paging and CSV export
+- **Row editor dialog** for editing, inserting and copying rows, with explicit NULL, column defaults and a multi-line editor
+- **Visual query builder**: table boxes, joins guessed from foreign keys, column checkboxes, filters with AND/OR, sorting, grouping and aggregates, with live SQL and result preview
+- **SQL console** with highlighting, multiple statements and history
+- Create, rename and drop tables and columns
 
 ## Build
 
-### Standalone (this directory)
+SQLite is linked statically. Either compile it from the [amalgamation](https://sqlite.org/download.html) by passing the folder that holds `sqlite3.c` and `sqlite3.h` (needed on Windows), or use the system's `libsqlite3.a` (Linux).
 
-```bash
-cd sqliteman
-cmake -S . -B build
-cmake --build build
+### Windows (MinGW-w64)
+
+With `gcc`, `g++` and `ninja` on `PATH`:
+
+```powershell
+cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -S . -B build-windows -DSQLITE_AMALGAMATION_DIR=C:/path/to/sqlite
 ```
 
-Binary: `sqliteman/build/sqliteman`
-
-### From the QtIDE repository root
-
-sqliteman is built by default (`BUILD_SQLITEMAN=ON`). You still need SQLite development files. Qt is only required if you also build `qtide`.
-
-```bash
-cmake -S . -B build
-cmake --build build --target sqliteman
+```powershell
+cmake --build build-windows
 ```
 
-To skip it:
+The result is `build-windows\sqliteman.exe`. Visual Studio's compiler also works.
+
+### Linux
 
 ```bash
-cmake -S . -B build -DBUILD_SQLITEMAN=OFF
+sudo apt install build-essential cmake libsqlite3-dev
+cmake -S . -B build-linux -DCMAKE_BUILD_TYPE=Release
+cmake --build build-linux
 ```
 
-Install (optional):
-
-```bash
-cmake --install build --prefix /usr/local
-```
+The `build/` folder in the repository holds an older Linux build of the previous version.
 
 ## Run
 
-```bash
-./build/sqliteman
-./build/sqliteman /path/to/data.sqlite
-./build/sqliteman --help
-./build/sqliteman --self-test
+```
+sqliteman                    start screen
+sqliteman data.sqlite        open (or create) a database
+sqliteman --self-test        check the database layer
 ```
 
-| Argument | Effect |
+Use a terminal with 256 colours and a font with box-drawing characters (Windows Terminal works well).
+
+## Keys
+
+`Esc` goes back and arrows move everywhere. Each screen lists its keys on the bottom line.
+
+| Screen | Keys |
 | --- | --- |
-| *(none)* | Start with no file open; use **Open / create database** |
-| `file.sqlite` | Open that path (created if missing) |
-| `-h` / `--help` | Print usage and exit |
-| `--self-test` | Create a temp DB, run create/insert/update/select, print `self-test ok` |
+| File browser | `Enter` open · `←` parent · type to search · `F2` only databases · `F3` hidden · `F4` go to path · `F5` new database |
+| Workspace | `Enter` data · `v` query builder · `:` SQL · `n` new table · `s` structure · `F2` rename · `Del` drop · `o` open |
+| Data grid | `Enter` edit row · `c` edit cell · `i` insert · `y` copy row · `Del` delete · `/` filter · `s` sort · `x` CSV |
+| Row dialog | `Ctrl+S` save · `Ctrl+N` NULL · `Ctrl+D` default (insert) · `Ctrl+R` revert (edit) · `Ctrl+E` big editor |
+| Query builder | `a` add table · `Space` show column · `f` filter · `s` sort · `g` aggregate · `j` join · `Tab` pane · `F5` run · `e` to console · `F1` help |
+| SQL console | `F5` or `Ctrl+R` run · `Tab` switch · `Ctrl+P` / `Ctrl+N` history · `Ctrl+O` CSV |
 
-If stdin or stdout is not a TTY, the program exits with an error unless you used `--help` or `--self-test`. Do not pipe it as an interactive UI.
+## Behaviour worth knowing
 
-## Quick start
+- NULL, empty text and the text `NULL` are different values. Press `Ctrl+N` for NULL.
+- Saving a row writes only the columns you changed.
+- BLOB values are shown by size and are read-only.
+- Rows in views, and in tables without a rowid or primary key, are read-only.
+- Grids show 200 rows per page; query results are capped at 10,000 rows.
+- The SQL console runs whatever you type, without confirmation.
+- Query history and the built query last until you quit.
+- The query builder covers `SELECT` with joins; subqueries and unions need the SQL console.
 
-1. Run `sqliteman` (optionally pass a `.sqlite` path).
-2. **Open / create database** — enter a file path, for example `data.sqlite`.
-3. **Create table** — name the table, add columns (type, primary key, NOT NULL, UNIQUE, default).
-4. Open the table → **Insert row** — fill the form, **Save**.
-5. **Browse / edit rows** — `e` or Enter to edit, `d` to delete.
-6. **Visual query builder** — pick columns and filters, then **Run query**.
-
-Names for tables and columns must start with a letter or underscore and contain only letters, digits, and `_` (max 128 characters).
-
-## Screens
-
-### Main menu
-
-| Item | Purpose |
-| --- | --- |
-| Open / create database | Path prompt; file is created if it does not exist |
-| Browse tables | List of user tables (SQLite internals such as `sqlite_master` are hidden) |
-| Create table | Column wizard, then `CREATE TABLE` |
-| Visual query builder | Guided `SELECT` |
-| SQL console | One statement, then a result grid |
-| Exit | Confirm if a database is open |
-
-Numbers `1`–`9` also select the corresponding menu line.
-
-### Tables
-
-Each table name opens the table menu. **＋ Create table…** runs the same wizard as the main menu. **← Back** or Esc returns.
-
-### Table menu
-
-| Item | Purpose |
-| --- | --- |
-| Browse / edit rows | Grid of data |
-| Insert row | Scrolling insert form |
-| Edit table structure | Column list; add / rename / drop |
-| Rename table | `ALTER TABLE … RENAME TO` |
-| Drop table | Confirmed `DROP TABLE` |
-
-### Create table wizard
-
-1. Table name.
-2. For each column: name, type (`INTEGER`, `TEXT`, `REAL`, `BLOB`, `NUMERIC`, or custom), optional PRIMARY KEY, NOT NULL, UNIQUE (not asked when the column is already PK), optional default.
-3. Enter an existing column line to remove it (after confirm).
-4. **✓ Create table** runs the DDL.
-
-Defaults: numbers are left as-is; other text is quoted as a SQL string. You can still type a raw expression (`0`, `'x'`, `(datetime('now'))`).
-
-SQLite `INTEGER PRIMARY KEY` empty values on insert are omitted so the rowid can autoincrement.
-
-### Table structure
-
-- Enter a column → **Rename column** or **Drop column** (`ALTER TABLE … DROP COLUMN` needs a recent SQLite, 3.35+).
-- **＋ Add column** — type, default, optional NOT NULL. A default is recommended when adding NOT NULL columns to a table that already has rows.
-
-### Browse rows
-
-Shows `rowid` (when the table has one) plus all columns. Page size follows the terminal height.
-
-| Key | Action |
-| --- | --- |
-| ↑ ↓ | Move the highlighted row |
-| ← → | Scroll columns horizontally |
-| PgUp / PgDn | Previous / next page |
-| `i` | Insert (same form as Insert row) |
-| `e` or Enter | Edit highlighted row |
-| `d` | Delete highlighted row (confirm) |
-| `r` | Reload schema and page |
-| Esc | Back to the table menu |
-
-Updates and deletes use `rowid` when available, otherwise the primary key. Tables with neither cannot be updated or deleted from this screen.
-
-### Insert / edit form
-
-Every column is listed. If they do not fit, the form scrolls with the focused field.
-
-| Key | Action |
-| --- | --- |
-| ↑ ↓ | Previous / next field (or Save / Cancel) |
-| Tab | Next field |
-| ← → | Move caret, or switch Save / Cancel |
-| Home / End | Start / end of the value |
-| PgUp / PgDn | Jump by a screen of fields |
-| Type / Backspace / Delete | Edit the focused value |
-| Enter | Next field; on the last field, focus Save; on Save, write; on Cancel, abort |
-| Esc | If the focused field was edited, restore that field only. If it was not edited, cancel the form and leave the row unchanged |
-| Ctrl+C | Cancel the form |
-
-Empty or the text `NULL` is stored as SQL NULL. **Save** commits; **Cancel** or a full Esc abort does not write.
-
-### Visual query builder
-
-1. Choose a table.
-2. The SQL preview updates as you change the query.
-3. Actions (← → ↑ ↓, Enter):
-
-| Action | Effect |
-| --- | --- |
-| Toggle columns | Enter a column to include/exclude; **Done** when finished |
-| Add WHERE condition | Column, operator, value (no value for `IS NULL` / `IS NOT NULL`) |
-| Remove WHERE condition | Pick a condition to drop |
-| Set ORDER BY | Column or none; then ascending vs descending |
-| Set LIMIT | Maximum rows (default 100) |
-| Change table | Resets columns, filters, and order |
-| Run query | Execute with bound `WHERE` values; show a result grid |
-| Back | Leave the builder |
-
-Operators: `=`, `!=`, `<`, `>`, `<=`, `>=`, `LIKE`, `NOT LIKE`, `IS NULL`, `IS NOT NULL`.
-
-Conditions are combined with `AND`. Filter values use placeholders (`?`), not string splicing.
-
-### SQL console and result grid
-
-Type one statement. `SELECT` (and other row-returning statements) open a grid: ← → scroll columns, PgUp/PgDn pages, Esc/Enter back. Statements with no result set show change count and last insert id.
-
-The console does **not** use bound parameters; only run SQL you trust.
-
-## Keyboard summary
-
-| Context | Keys |
-| --- | --- |
-| Any menu | ↑ ↓, Home/End, Enter, Esc, `1`–`9` |
-| Confirm dialog | ← →, Enter, `y` / `n`, Esc = No |
-| Text prompt | Type, Backspace, Enter, Esc = cancel (empty) |
-| Browse grid | ↑ ↓ ← →, PgUp/PgDn, `i` `e` `d` `r`, Enter, Esc |
-| Row form | ↑ ↓ Tab ← → Home/End PgUp/PgDn, type, Esc, Save/Cancel |
-| Query builder | ← → ↑ ↓, Enter, Esc |
-| Result grid | ← →, PgUp/PgDn, Esc or Enter |
-
-## Project layout
+## Layout
 
 ```
-sqliteman/
-  CMakeLists.txt
-  README.md
-  src/
-    main.cpp    CLI, --help, --self-test
-    app.cpp     Screens and workflows
-    app.h
-    db.cpp      SQLite access (prepared statements, quoting)
-    db.h
-    tui.cpp     Terminal UI (raw mode, menus, form, grid)
-    tui.h
+src/main.cpp          command line and self-test
+src/app.cpp           screens
+src/tui.cpp           terminal layer (Linux and Windows)
+src/widgets.cpp       dialogs, row editor, data grid
+src/filebrowser.cpp   file browser
+src/query.cpp         query model and SQL generation
+src/querybuilder.cpp  visual query builder
+src/db.cpp            SQLite access
 ```
-
-Runtime notes:
-
-- `PRAGMA foreign_keys = ON` and a busy timeout of 4 seconds
-- Identifiers are quoted with double quotes
-- `WITHOUT ROWID` tables rely on primary-key columns for update/delete
-
-## Limitations
-
-- Interactive use only (no batch/script mode besides `--self-test`)
-- One statement at a time in the SQL console
-- Query builder is `SELECT` only (no joins, `OR`, `GROUP BY`, or subqueries)
-- BLOB values appear as SQLite’s text conversion; this is not a binary editor
-- Dropping columns requires SQLite 3.35 or newer
-- Table/column names must match the identifier rules above
-
-## Troubleshooting
-
-| Problem | What to try |
-| --- | --- |
-| `needs an interactive terminal` | Run in a real terminal, not a pipe or IDE capture that is not a TTY |
-| Garbled boxes or `…` | UTF-8 locale and a Unicode font |
-| Colors missing | Terminal with ANSI color; avoid `TERM=dumb` |
-| `DROP COLUMN` failed | Upgrade SQLite |
-| Cannot edit/delete a row | Table may be `WITHOUT ROWID` and have no primary key |
-| Insert/update error | Check NOT NULL, UNIQUE, and foreign keys |
 
 ## License
 

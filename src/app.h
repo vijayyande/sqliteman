@@ -1,7 +1,9 @@
 #pragma once
 
 #include "db.h"
+#include "query.h"
 #include "tui.h"
+#include "widgets.h"
 
 #include <string>
 #include <vector>
@@ -12,26 +14,24 @@ public:
     int run();
 
 private:
-    void mainMenu();
-    void openDatabase();
-    void tableList();
-    void tableActions(const std::string& table);
-    void createTableWizard();
-    void editTable(const std::string& table);
+    bool openPath(const std::string& path);
+    bool chooseDatabase();
+    bool home();       // false means quit
+    void workspace();  // returns when the user goes back to the home screen
     void browseRows(const std::string& table);
-    void insertRow(const std::string& table);
-    void editSelectedRow(const std::string& table, const QueryResult& page, int rowIndex,
-                         bool usesRowId);
-    void deleteSelectedRow(const std::string& table, const QueryResult& page, int rowIndex,
-                           bool usesRowId);
+    void rowEditor(const std::string& table, const std::vector<std::string>& keys,
+                   const std::vector<std::string>& pageColumns, const std::vector<Value>* row, bool inserting);
+    void createTableWizard();
+    bool askColumn(TableCreateColumn& col, bool forNewTable);
+    void editStructure(const std::string& table);
     void queryBuilder();
-    void sqlConsole();
-    void showResult(const QueryResult& result, const std::string& title);
-
-    std::string rowWhere(const std::string& table, const QueryResult& page, int rowIndex,
-                         bool usesRowId, std::vector<std::string>& binds) const;
+    void sqlConsole(const std::string& initial);
+    void exportCsv(const std::string& suggestedName, const std::string& sql, const std::vector<Value>& binds);
 
     Tui tui_;
     Database db_;
+    Query query_;
     std::string pendingPath_;
+    std::string console_;
+    std::vector<std::string> history_;
 };

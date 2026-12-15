@@ -1,51 +1,111 @@
 #include "app.h"
 #include "db.h"
+#include "query.h"
+
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 #include <cstdio>
 #include <iostream>
 #include <string>
-#include <unistd.h>
 
 namespace {
+
+bool interactive() {
+#ifdef _WIN32
+    return _isatty(0) && _isatty(1);
+#else
+    return isatty(STDIN_FILENO) && isatty(STDOUT_FILENO);
+#endif
+}
 
 int selfTest() {
     const std::string path = "sqliteman-self-test.sqlite";
     std::remove(path.c_str());
-    Database db;
+    int failures = 0;
     std::string err;
-    if (!db.open(path, err)) {
-        std::cerr << "open: " << err << "\n";
-        return 1;
+    auto check = [&](bool ok, const std::string& what) {
+        if (!ok) {
+            std::cerr << "FAIL: " << what << (err.empty() ? "" : " (" + err + ")") << "\n";
+            ++failures;
+        }
+    };
+    {
+        Database db;
+        check(db.open(path, err), "open");
+        TableCreateColumn id{"id", "INTEGER", true, false, false, {}};
+        TableCreateColumn name{"name", "TEXT", false, true, false, {}};
+        TableCreateColumn age{"age", "INTEGER", false, false, false, "7"};
+        check(db.createTable("people", {id, name, age}, err), "create table");
+
+        const auto keys = db.keyColumns("people");
+        check(keys.size() == 1 && keys[0] == "rowid", "rowid key");
+
+        check(db.insertRow("people", {"name"}, {Value::text("Ada")}).ok, "insert with default");
+        check(db.insertRow("people", {"name", "age"}, {Value::text("NULL"), Value::null()}).ok, "insert null");
+
+        QueryResult r = db.execute("SELECT name, age FROM people ORDER BY id");
+        check(r.ok && r.rows.size() == 2, "select");
+        if (r.ok && r.rows.size() == 2) {
+            check(r.rows[0][1].data == "7", "column default applied");
+            check(r.rows[1][0].type == Value::Type::Text, "text NULL stays text");
+            check(r.rows[1][1].type == Value::Type::Null, "real NULL stays NULL");
+        }
+
+        r = db.updateRow("people", {"name"}, {Value::text("Grace")}, keys, {Value::guess("1")});
+        check(r.ok && r.changes == 1, "update");
+
+        Query q;
+        q.addTable("people", db.tableInfo("people", err));
+        QField field;
+        field.column = "name";
+        q.fields.push_back(field);
+        QFilter filter;
+        filter.column = "name";
+        filter.op = "starts with";
+        filter.value = "Gr";
+        q.filters.push_back(filter);
+        filter.column = "age";
+        filter.op = "BETWEEN";
+        filter.value = "100";
+        filter.value2 = "200";
+        filter.orBefore = true;
+        q.filters.push_back(filter);
+        std::vector<Value> binds;
+        std::string sql = q.sql(&binds);
+        r = db.execute(sql, binds);
+        err = r.error;
+        check(r.ok && r.rows.size() == 1 && r.rows[0][0].data == "Grace", "builder filters");
+        check(db.execute(q.sql(nullptr)).ok, "builder literal SQL");
+
+        q.filters.clear();
+        q.fields[0].agg = Agg::Count;
+        filter = QFilter{};
+        filter.column = "name";
+        filter.agg = Agg::Count;
+        filter.op = ">";
+        filter.value = "1";
+        q.filters.push_back(filter);
+        binds.clear();
+        sql = q.sql(&binds);
+        r = db.execute(sql, binds);
+        err = r.error;
+        check(r.ok && r.rows.size() == 1 && r.rows[0][0].data == "2", "builder aggregate");
+
+        err.clear();
+        r = db.runScript("CREATE TABLE k(a TEXT PRIMARY KEY) WITHOUT ROWID; INSERT INTO k VALUES('x');");
+        check(r.ok && r.changes == 1, "script");
+        const auto pk = db.keyColumns("k");
+        check(pk.size() == 1 && pk[0] == "a", "primary key of WITHOUT ROWID");
+        check(db.deleteRow("k", pk, {Value::text("x")}).changes == 1, "delete");
     }
-    TableCreateColumn id{"id", "INTEGER", true, false, false, {}};
-    TableCreateColumn name{"name", "TEXT", false, true, false, {}};
-    if (!db.createTable("people", {id, name}, err)) {
-        std::cerr << "create: " << err << "\n";
-        return 1;
-    }
-    auto ins = db.insertRow("people", {"name"}, {std::optional<std::string>{"Ada"}});
-    if (!ins.ok) {
-        std::cerr << "insert: " << ins.error << "\n";
-        return 1;
-    }
-    auto sel = db.selectPaged("people", {"id", "name"}, {}, {}, "id", 10, 0);
-    if (!sel.ok || sel.rows.size() != 1 || sel.rows[0][1] != "Ada") {
-        std::cerr << "select failed\n";
-        return 1;
-    }
-    auto upd = db.updateRow("people", "id=?", {"1"}, {"name"}, {std::optional<std::string>{"Grace"}});
-    if (!upd.ok) {
-        std::cerr << "update: " << upd.error << "\n";
-        return 1;
-    }
-    std::string whereSql = Database::quoteIdent("name") + " LIKE ?";
-    auto q = db.execute("SELECT name FROM people WHERE " + whereSql, {"G%"});
-    if (!q.ok || q.rows.empty() || q.rows[0][0] != "Grace") {
-        std::cerr << "query builder bind failed\n";
-        return 1;
-    }
-    db.close();
     std::remove(path.c_str());
+    if (failures) {
+        return 1;
+    }
     std::cout << "self-test ok\n";
     return 0;
 }
@@ -57,10 +117,10 @@ int main(int argc, char** argv) {
     if (argc >= 2) {
         const std::string arg = argv[1];
         if (arg == "-h" || arg == "--help") {
-            std::cout << "sqliteman — console SQLite manager\n"
+            std::cout << "sqliteman - console SQLite manager\n"
                          "Usage: sqliteman [database.sqlite]\n"
                          "       sqliteman --self-test\n\n"
-                         "Arrow keys navigate menus. Esc goes back.\n";
+                         "Arrow keys navigate. Esc goes back.\n";
             return 0;
         }
         if (arg == "--self-test") {
@@ -68,7 +128,7 @@ int main(int argc, char** argv) {
         }
         path = arg;
     }
-    if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) {
+    if (!interactive()) {
         std::cerr << "sqliteman needs an interactive terminal (or --self-test / --help).\n";
         return 1;
     }
