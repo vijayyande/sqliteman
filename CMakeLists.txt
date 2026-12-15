@@ -13,6 +13,7 @@ add_executable(sqliteman
     src/query.cpp
     src/querybuilder.cpp
     src/filebrowser.cpp
+    src/recent.cpp
     src/app.cpp
 )
 

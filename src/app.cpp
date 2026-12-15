@@ -2,6 +2,7 @@
 
 #include "filebrowser.h"
 #include "querybuilder.h"
+#include "recent.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -74,6 +75,9 @@ bool App::openPath(const std::string& path) {
     }
     query_ = Query{};
     console_.clear();
+    if (path != ":memory:") {
+        recent::add(path);
+    }
     return true;
 }
 
@@ -98,12 +102,38 @@ bool App::home() {
         db_.isOpen() ? "Back to " + fs::path(db_.path()).filename().string() : "Temporary in-memory database",
         "Quit",
     };
-    int sel = db_.isOpen() ? 2 : 0;
+    const int nItems = static_cast<int>(items.size());
+    std::vector<std::string> files = recent::load();
+    // The actions come first, then one entry per recent file.
+    int sel = db_.isOpen() ? 2 : (files.empty() ? 0 : nItems);
+    int scroll = 0;
+
+    auto openRecent = [&](int index) {
+        const std::string path = files[static_cast<size_t>(index)];
+        std::error_code ec;
+        // Opening a missing path would silently create an empty database.
+        if (!fs::exists(path, ec)) {
+            if (confirmBox(tui_, "File not found", path + "\n\nRemove it from the recent list?")) {
+                recent::remove(path);
+                files = recent::load();
+            }
+            return false;
+        }
+        return openPath(path);
+    };
+
     while (true) {
+        const int nFiles = static_cast<int>(files.size());
+        const int total = nItems + nFiles;
+        sel = std::clamp(sel, 0, total - 1);
+        const int recentRows = nFiles ? nFiles + 2 : 0;  // blank line and heading
+        const int wanted = nItems + recentRows + 2;
+
         tui_.begin();
         tui_.titleBar("SQLite Manager", "console database workbench");
         int y = 2;
-        if (tui_.rows() >= 20 && tui_.cols() >= 50) {
+        // The logo gives way to the recent list on short terminals.
+        if (tui_.rows() >= wanted + 12 && tui_.cols() >= 50) {
             const int x = (tui_.cols() - 45) / 2;
             for (int i = 0; i < 6; ++i) {
                 tui_.text(y + i, x, logo[i], Style{81 - i * 6, 234, kBold});
@@ -112,29 +142,90 @@ bool App::home() {
             tui_.text(y, (tui_.cols() - 27) / 2, "M A N A G E R   ·   2 . 0", theme::Muted);
             y += 2;
         }
-        const Rect r{y, std::max(0, (tui_.cols() - 46) / 2), static_cast<int>(items.size()) + 2,
-                     std::min(46, tui_.cols())};
+        const int boxW = std::clamp(tui_.cols() - 8, 20, nFiles ? 90 : 46);
+        const Rect r{y, std::max(0, (tui_.cols() - boxW) / 2), std::max(3, std::min(wanted, tui_.rows() - 1 - y)),
+                     boxW};
         tui_.shadow(r);
         tui_.box(r, "Start", theme::BorderFocus, theme::Panel);
-        for (int i = 0; i < static_cast<int>(items.size()); ++i) {
-            tui_.field(r.y + 1 + i, r.x + 2, r.w - 4, (i == sel ? "▸ " : "  ") + items[static_cast<size_t>(i)],
-                       i == sel ? theme::CellSel : theme::Panel);
+
+        // Lines inside the box: an item index, -1 for blank, -2 for the heading.
+        std::vector<int> lines;
+        for (int i = 0; i < nItems; ++i) {
+            lines.push_back(i);
         }
-        tui_.statusBar("↑↓:move|Enter:select|Esc:quit");
+        if (nFiles) {
+            lines.push_back(-1);
+            lines.push_back(-2);
+            for (int i = 0; i < nFiles; ++i) {
+                lines.push_back(nItems + i);
+            }
+        }
+        const int view = std::max(1, r.h - 2);
+        const int selLine = static_cast<int>(std::find(lines.begin(), lines.end(), sel) - lines.begin());
+        scroll = std::clamp(scroll, std::max(0, selLine - view + 1), selLine);
+        scroll = std::clamp(scroll, 0, std::max(0, static_cast<int>(lines.size()) - view));
+
+        for (int i = 0; i < view && scroll + i < static_cast<int>(lines.size()); ++i) {
+            const int item = lines[static_cast<size_t>(scroll + i)];
+            const int row = r.y + 1 + i;
+            const bool hi = item == sel;
+            const std::string marker = hi ? "▸ " : "  ";
+            if (item == -2) {
+                tui_.text(row, r.x + 2, "Recent files", theme::PanelAccent, r.w - 4);
+            } else if (item >= 0 && item < nItems) {
+                tui_.field(row, r.x + 2, r.w - 4, marker + items[static_cast<size_t>(item)],
+                           hi ? theme::CellSel : theme::Panel);
+            } else if (item >= nItems) {
+                const int index = item - nItems;
+                const fs::path p(files[static_cast<size_t>(index)]);
+                std::error_code ec;
+                const bool missing = !fs::exists(p, ec);
+                const Style st = hi ? theme::CellSel : (missing ? theme::PanelMuted : theme::Panel);
+                const std::string number = index < 9 ? std::to_string(index + 1) + "  " : "   ";
+                const std::string name = p.filename().string() + (missing ? "  (missing)" : "");
+                tui_.field(row, r.x + 2, r.w - 4, marker + number + name, st);
+                const int used = Tui::width(marker + number + name) + 3;
+                const int room = r.w - 4 - used;
+                if (room >= 12) {
+                    Style dim = st;
+                    if (!hi) {
+                        dim = theme::PanelMuted;
+                    }
+                    tui_.text(row, r.x + 2 + used, p.parent_path().string(), dim, room);
+                }
+            }
+        }
+        tui_.statusBar(nFiles ? "↑↓:move|Enter:open|1-9:open recent|Del:forget|Esc:quit"
+                              : "↑↓:move|Enter:select|Esc:quit");
         tui_.flush();
 
         const KeyEvent k = tui_.readKey();
-        const int n = static_cast<int>(items.size());
+        const bool onFile = sel >= nItems;
         if (k.key == Key::Up) {
-            sel = (sel + n - 1) % n;
+            sel = (sel + total - 1) % total;
         } else if (k.key == Key::Down || k.key == Key::Tab) {
-            sel = (sel + 1) % n;
+            sel = (sel + 1) % total;
+        } else if (k.key == Key::Char && k.text.size() == 1 && k.text[0] >= '1' && k.text[0] <= '9' &&
+                   k.text[0] - '1' < nFiles) {
+            if (openRecent(k.text[0] - '1')) {
+                workspace();
+                return true;
+            }
+        } else if (k.key == Key::Delete && onFile) {
+            // Only the list entry is removed, never the file.
+            recent::remove(files[static_cast<size_t>(sel - nItems)]);
+            files = recent::load();
         } else if (k.key == Key::Esc || k.isCtrl('c') || (k.key == Key::Enter && sel == 3)) {
             if (confirmBox(tui_, "Quit", "Close SQLite Manager?")) {
                 return false;
             }
         } else if (k.key == Key::Enter) {
-            if (sel == 0) {
+            if (onFile) {
+                if (openRecent(sel - nItems)) {
+                    workspace();
+                    return true;
+                }
+            } else if (sel == 0) {
                 if (chooseDatabase()) {
                     workspace();
                     return true;
