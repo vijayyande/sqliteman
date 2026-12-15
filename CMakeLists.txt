@@ -20,6 +20,7 @@ set(COMMON_SOURCES
     src/filebrowser.cpp
     src/recent.cpp
     src/app.cpp
+    src/theme.cpp
 )
 
 # SQLite is linked statically: either the system's libsqlite3.a, or compiled
@@ -68,7 +69,7 @@ configure_app(sqliteman TRUE)
 
 if(BUILD_DBMAN)
     if(WIN32)
-        set(ODBC_LIBRARIES odbc32 odbccp32)
+        set(ODBC_LIBRARIES odbc32 odbccp32 ws2_32)
         set(ODBC_FOUND TRUE)
     else()
         find_path(ODBC_INCLUDE_DIR NAMES sql.h)
@@ -81,8 +82,10 @@ if(BUILD_DBMAN)
         endif()
     endif()
     if(ODBC_FOUND)
-        add_executable(dbman ${COMMON_SOURCES} src/odbc.cpp src/connect.cpp src/odbctest.cpp)
-        target_compile_definitions(dbman PRIVATE SQLMAN_ODBC)
+        add_executable(dbman ${COMMON_SOURCES} src/odbc.cpp src/connect.cpp src/odbctest.cpp
+            src/serverdb.cpp src/pgdb.cpp src/mydb.cpp src/dynlib.cpp src/servertest.cpp
+            src/net.cpp src/redis.cpp src/nosqlui.cpp src/mongo.cpp src/mongoui.cpp)
+        target_compile_definitions(dbman PRIVATE SQLMAN_ODBC SQLMAN_MONGO)
         if(ODBC_INCLUDE_DIR)
             target_include_directories(dbman PRIVATE ${ODBC_INCLUDE_DIR})
         endif()

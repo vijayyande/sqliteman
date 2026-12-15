@@ -2,10 +2,12 @@
 
 #include "filebrowser.h"
 #include "flavor.h"
+#include "themes.h"
 #include "querybuilder.h"
 #include "recent.h"
 #ifdef SQLMAN_ODBC
 #include "connect.h"
+#include "nosqlui.h"
 #endif
 
 #include <algorithm>
@@ -104,15 +106,29 @@ bool App::adopt(std::unique_ptr<Db> db, const std::string& recentEntry) {
 bool App::connectServer() {
     std::string saved;
     auto db = connectDialog(tui_, saved);
-    return db && adopt(std::move(db), "odbc:" + saved);
+    return db && adopt(std::move(db), saved);
+}
+
+void App::connectNoSql(const std::string& spec) {
+    std::string saved;
+    browseNoSql(tui_, spec, saved);
+    if (!saved.empty()) {
+        recent::addConnection(saved);
+    }
 }
 
 bool App::openConnection(const std::string& connectionString) {
+    if (connectionString.rfind("redis:", 0) == 0 || connectionString.rfind("mongo:", 0) == 0) {
+        connectNoSql(connectionString);
+        return false;  // the browser ran and ended; stay on the start screen
+    }
     std::string saved;
     auto db = reconnect(tui_, connectionString, saved);
-    return db && adopt(std::move(db), "odbc:" + saved);
+    return db && adopt(std::move(db), saved);
 }
 #else
+void App::connectNoSql(const std::string&) {}
+
 bool App::connectServer() {
     return false;
 }
@@ -148,12 +164,14 @@ bool App::home() {
         "███████║╚██████╔╝███████╗██║   ██║   ███████╗",
         "╚══════╝ ╚══▀▀═╝ ╚══════╝╚═╝   ╚═╝   ╚══════╝",
     };
-    enum Act { ActBrowse, ActPath, ActConnect, ActSession, ActQuit };
+    enum Act { ActBrowse, ActPath, ActConnect, ActNoSql, ActSession, ActQuit };
     std::vector<std::string> items = {"Browse files…", "Open a path…"};
     std::vector<Act> acts = {ActBrowse, ActPath};
     if (kOdbcBuild) {
         items.emplace_back("Connect to a database server…");
         acts.push_back(ActConnect);
+        items.emplace_back("Connect to Redis or MongoDB…");
+        acts.push_back(ActNoSql);
     }
     items.push_back(db_->isOpen() ? "Back to " + db_->name() : "Temporary in-memory database");
     acts.push_back(ActSession);
@@ -168,7 +186,9 @@ bool App::home() {
     auto openRecent = [&](int index) {
         const std::string path = files[static_cast<size_t>(index)];
         if (recent::isConnection(path)) {
-            return openConnection(recent::connectionString(path));
+            const bool opened = openConnection(recent::connectionString(path));
+            files = recentEntries();  // a NoSQL browser may have changed the list
+            return opened;
         }
         std::error_code ec;
         // Opening a missing path would silently create an empty database.
@@ -206,7 +226,7 @@ bool App::home() {
                     }
                     line.resize(pos);
                 }
-                tui_.text(y + i, x, line, Style{81 - i * 6, 234, kBold});
+                tui_.text(y + i, x, line, Style{theme::Logo[i], theme::Base.bg, kBold});
             }
             y += 7;
             tui_.text(y, (tui_.cols() - 27) / 2, "M A N A G E R   ·   2 . 0", theme::Muted);
@@ -268,8 +288,8 @@ bool App::home() {
                 }
             }
         }
-        tui_.statusBar(nFiles ? "↑↓:move|Enter:open|1-9:open recent|Del:forget|Esc:quit"
-                              : "↑↓:move|Enter:select|Esc:quit");
+        tui_.statusBar(nFiles ? "↑↓:move|Enter:open|1-9:open recent|Del:forget|t:theme|Esc:quit"
+                              : "↑↓:move|Enter:select|t:theme|Esc:quit");
         tui_.flush();
 
         const KeyEvent k = tui_.readKey();
@@ -284,6 +304,8 @@ bool App::home() {
                 workspace();
                 return true;
             }
+        } else if (k.is('t')) {
+            chooseTheme(tui_);
         } else if (k.key == Key::Delete && onFile) {
             // Only the list entry is removed, never the file.
             recent::remove(files[static_cast<size_t>(sel - nItems)]);
@@ -308,6 +330,9 @@ bool App::home() {
                     workspace();
                     return true;
                 }
+            } else if (acts[static_cast<size_t>(sel)] == ActNoSql) {
+                connectNoSql({});
+                files = recentEntries();
             } else if (acts[static_cast<size_t>(sel)] == ActPath) {
                 const auto path = inputBox(tui_, "Open database", "File path (created if missing):", "data.sqlite");
                 if (path && !path->empty() && openPath(*path)) {
@@ -425,7 +450,7 @@ void App::workspace() {
                 tui_.text(data.y + 1, data.x + 2, info.sample.error, theme::Error, data.w - 4);
             }
         }
-        tui_.statusBar("Enter:data|v:query builder|::SQL|n:new table|s:structure|F2:rename|Del:drop|o:open|Esc:home");
+        tui_.statusBar("Enter:data|v:query builder|::SQL|n:new table|s:structure|F2:rename|Del:drop|o:open|t:theme|Esc:home");
         tui_.flush();
 
         const KeyEvent k = tui_.readKey();
@@ -450,6 +475,8 @@ void App::workspace() {
         } else if (k.is('v') || k.is('q')) {
             queryBuilder();
             stale = true;
+        } else if (k.is('t')) {
+            chooseTheme(tui_);
         } else if (k.is(':')) {
             sqlConsole(console_);
             stale = true;

@@ -1,6 +1,8 @@
 #include "connect.h"
+#include "nosqlui.h"
 
 #include "odbc.h"
+#include "serverdb.h"
 #include "widgets.h"
 
 #include <algorithm>
@@ -115,8 +117,119 @@ std::unique_ptr<Db> tryConnect(Tui& t, const std::string& connectionString, std:
         messageBox(t, "Cannot connect", err, true);
         return nullptr;
     }
-    saved = withoutPassword(connectionString);
+    saved = "odbc:" + withoutPassword(connectionString);
     return db;
+}
+
+// ---- native PostgreSQL and MySQL/MariaDB ------------------------------------
+
+std::string encodeValue(const std::string& v) {
+    std::string out;
+    for (const char c : v) {
+        if (c == ';' || c == '%') {
+            out += c == ';' ? "%3B" : "%25";
+        } else {
+            out += c;
+        }
+    }
+    return out;
+}
+
+std::string decodeValue(const std::string& v) {
+    std::string out;
+    for (size_t i = 0; i < v.size(); ++i) {
+        if (v[i] == '%' && i + 2 < v.size() + 0 && v.compare(i, 3, "%3B") == 0) {
+            out += ';';
+            i += 2;
+        } else if (v[i] == '%' && v.compare(i, 3, "%25") == 0) {
+            out += '%';
+            i += 2;
+        } else {
+            out += v[i];
+        }
+    }
+    return out;
+}
+
+std::string nativeSpec(bool pg, const NativeTarget& t) {
+    std::string out = pg ? "pg:" : "mysql:";
+    out += "host=" + encodeValue(t.host) + ";port=" + encodeValue(t.port) + ";database=" + encodeValue(t.database) +
+           ";user=" + encodeValue(t.user);
+    return out;
+}
+
+bool parseNative(const std::string& spec, bool& pg, NativeTarget& t) {
+    pg = spec.rfind("pg:", 0) == 0;
+    if (!pg && spec.rfind("mysql:", 0) != 0) {
+        return false;
+    }
+    const std::string rest = spec.substr(spec.find(':') + 1);
+    size_t i = 0;
+    while (i < rest.size()) {
+        size_t end = rest.find(';', i);
+        if (end == std::string::npos) {
+            end = rest.size();
+        }
+        const std::string part = rest.substr(i, end - i);
+        const size_t eq = part.find('=');
+        if (eq != std::string::npos) {
+            const std::string key = part.substr(0, eq);
+            const std::string value = decodeValue(part.substr(eq + 1));
+            if (key == "host") {
+                t.host = value;
+            } else if (key == "port") {
+                t.port = value;
+            } else if (key == "database") {
+                t.database = value;
+            } else if (key == "user") {
+                t.user = value;
+            }
+        }
+        i = end + 1;
+    }
+    return true;
+}
+
+std::unique_ptr<Db> openNative(Tui& t, bool pg, const NativeTarget& target, std::string& saved) {
+    std::string err;
+    auto db = pg ? openPostgres(target, err) : openMySql(target, err);
+    if (!db) {
+        messageBox(t, "Cannot connect", err, true);
+        return nullptr;
+    }
+    saved = nativeSpec(pg, target);
+    return db;
+}
+
+std::unique_ptr<Db> nativeDialog(Tui& t, bool pg, std::string& saved) {
+    const std::string title = pg ? "PostgreSQL" : "MySQL / MariaDB";
+    NativeTarget target;
+    const auto host = inputBox(t, title, "Server host", "localhost");
+    if (!host || host->empty()) {
+        return nullptr;
+    }
+    target.host = *host;
+    const auto port = inputBox(t, title, "Port", pg ? "5432" : "3306");
+    if (!port) {
+        return nullptr;
+    }
+    target.port = *port;
+    const auto database = inputBox(t, title, pg ? "Database" : "Database (empty to list every database)");
+    if (!database) {
+        return nullptr;
+    }
+    target.database = *database;
+    const auto user = inputBox(t, title, "User name", pg ? "postgres" : "root");
+    if (!user) {
+        return nullptr;
+    }
+    target.user = *user;
+    const auto password = inputBox(t, title, "Password (empty for none)", {}, true);
+    if (!password) {
+        return nullptr;
+    }
+    target.password = *password;
+    return openNative(t, pg, target, saved);
 }
 
 // Asks for the missing details of a driver and builds the connection string.
@@ -193,6 +306,10 @@ std::optional<std::string> driverDetails(Tui& t, const std::string& driver) {
 
 }  // namespace
 
+bool parseNativeSpec(const std::string& spec, bool& pg, NativeTarget& target) {
+    return parseNative(spec, pg, target);
+}
+
 std::string withoutPassword(const std::string& connectionString) {
     std::string out;
     for (const auto& p : parse(connectionString)) {
@@ -203,23 +320,102 @@ std::string withoutPassword(const std::string& connectionString) {
     return out;
 }
 
+namespace {
+
+// redis://[:password@]host[:port][/db]   mongodb://[user[:password]@]host[:port][/db][?authSource=x]
+// A password in the URL is ignored on purpose: it is asked for instead.
+std::string noSqlSpecFromUrl(const std::string& url) {
+    const bool redis = url.rfind("redis://", 0) == 0;
+    if (!redis && url.rfind("mongodb://", 0) != 0) {
+        return {};
+    }
+    NoSqlSpec s;
+    s.scheme = redis ? "redis" : "mongo";
+    s.port = redis ? "6379" : "27017";
+    std::string rest = url.substr(url.find("//") + 2);
+    const size_t query = rest.find('?');
+    if (query != std::string::npos) {
+        const std::string q = rest.substr(query + 1);
+        const size_t at = q.find("authSource=");
+        if (at != std::string::npos) {
+            s.authDb = q.substr(at + 11, q.find('&', at) - at - 11);
+        }
+        rest.erase(query);
+    }
+    const size_t slash = rest.find('/');
+    std::string authority = rest.substr(0, slash);
+    if (slash != std::string::npos) {
+        s.database = rest.substr(slash + 1);
+    }
+    const size_t at = authority.rfind('@');
+    if (at != std::string::npos) {
+        const std::string userinfo = authority.substr(0, at);
+        if (!redis) {
+            s.user = userinfo.substr(0, userinfo.find(':'));
+        }
+        authority.erase(0, at + 1);
+    }
+    const size_t colon = authority.find(':');
+    s.host = authority.substr(0, colon);
+    if (colon != std::string::npos && colon + 1 < authority.size()) {
+        s.port = authority.substr(colon + 1);
+    }
+    return s.host.empty() ? std::string() : formatNoSqlSpec(s);
+}
+
+}  // namespace
+
+std::string specFromUrl(const std::string& url) {
+    if (const std::string nosql = noSqlSpecFromUrl(url); !nosql.empty()) {
+        return nosql;
+    }
+    struct Scheme {
+        const char* prefix;
+        bool pg;
+        const char* port;
+    };
+    static const Scheme schemes[] = {{"postgresql://", true, "5432"}, {"postgres://", true, "5432"},
+                                     {"mysql://", false, "3306"},     {"mariadb://", false, "3306"}};
+    for (const auto& sc : schemes) {
+        const std::string prefix = sc.prefix;
+        if (url.rfind(prefix, 0) != 0) {
+            continue;
+        }
+        std::string rest = url.substr(prefix.size());
+        NativeTarget t;
+        t.port = sc.port;
+        const size_t slash = rest.find('/');
+        std::string authority = rest.substr(0, slash);
+        if (slash != std::string::npos) {
+            t.database = rest.substr(slash + 1, rest.find('?', slash) - slash - 1);
+        }
+        const size_t at = authority.rfind('@');
+        if (at != std::string::npos) {
+            const std::string userinfo = authority.substr(0, at);
+            t.user = userinfo.substr(0, userinfo.find(':'));  // a password in the URL is ignored on purpose
+            authority.erase(0, at + 1);
+        }
+        const size_t colon = authority.find(':');
+        t.host = authority.substr(0, colon);
+        if (colon != std::string::npos && colon + 1 < authority.size()) {
+            t.port = authority.substr(colon + 1);
+        }
+        return t.host.empty() ? std::string() : nativeSpec(sc.pg, t);
+    }
+    return {};
+}
+
 std::unique_ptr<Db> connectDialog(Tui& t, std::string& saved) {
     const std::vector<OdbcSource> sources = OdbcDatabase::dataSources();
     const std::vector<OdbcSource> drivers = OdbcDatabase::drivers();
-    std::vector<std::string> items;
+    std::vector<std::string> items = {"PostgreSQL            (built in)", "MySQL / MariaDB      (built in)"};
     for (const auto& s : sources) {
-        items.push_back("Data source   " + s.name + (s.description.empty() ? "" : "  (" + s.description + ")"));
+        items.push_back("ODBC data source   " + s.name + (s.description.empty() ? "" : "  (" + s.description + ")"));
     }
     for (const auto& d : drivers) {
-        items.push_back("Driver        " + d.name);
+        items.push_back("ODBC driver        " + d.name);
     }
-    items.emplace_back("Type a connection string…");
-    if (drivers.empty() && sources.empty()) {
-        messageBox(t, "No ODBC drivers",
-                   "No ODBC data sources or drivers were found.\n\n"
-                   "Install the ODBC driver of your database (PostgreSQL, MySQL/MariaDB, SQL Server, Oracle, …),\n"
-                   "or type a connection string.");
-    }
+    items.emplace_back("ODBC connection string…");
     int selected = 0;
     while (true) {
         selected = popupMenu(t, "Connect to a database", items, selected);
@@ -227,9 +423,16 @@ std::unique_ptr<Db> connectDialog(Tui& t, std::string& saved) {
             return nullptr;
         }
         const size_t pick = static_cast<size_t>(selected);
+        if (pick < 2) {
+            if (auto db = nativeDialog(t, pick == 0, saved)) {
+                return db;
+            }
+            continue;
+        }
+        const size_t odbcPick = pick - 2;
         std::string conn;
-        if (pick < sources.size()) {
-            const std::string& dsn = sources[pick].name;
+        if (odbcPick < sources.size()) {
+            const std::string& dsn = sources[odbcPick].name;
             const auto user = inputBox(t, dsn, "User name (empty to use what the data source stores)");
             if (!user) {
                 continue;
@@ -242,8 +445,8 @@ std::unique_ptr<Db> connectDialog(Tui& t, std::string& saved) {
                 }
                 conn += "UID=" + braced(*user) + ";PWD=" + braced(*password) + ";";
             }
-        } else if (pick < sources.size() + drivers.size()) {
-            const auto details = driverDetails(t, drivers[pick - sources.size()].name);
+        } else if (odbcPick < sources.size() + drivers.size()) {
+            const auto details = driverDetails(t, drivers[odbcPick - sources.size()].name);
             if (!details) {
                 continue;
             }
@@ -261,8 +464,18 @@ std::unique_ptr<Db> connectDialog(Tui& t, std::string& saved) {
     }
 }
 
-std::unique_ptr<Db> reconnect(Tui& t, const std::string& savedConnection, std::string& saved) {
-    std::string conn = savedConnection;
+std::unique_ptr<Db> reconnect(Tui& t, const std::string& spec, std::string& saved) {
+    bool pg = false;
+    NativeTarget target;
+    if (parseNative(spec, pg, target)) {
+        const auto password = inputBox(t, "Password", "Password for " + (target.user.empty() ? std::string("this connection") : target.user) + " (empty for none)", {}, true);
+        if (!password) {
+            return nullptr;
+        }
+        target.password = *password;
+        return openNative(t, pg, target, saved);
+    }
+    std::string conn = spec.rfind("odbc:", 0) == 0 ? spec.substr(5) : spec;
     if (hasUser(conn) && !hasPassword(conn)) {
         const auto password = inputBox(t, "Password", "Password for this connection (empty for none)", {}, true);
         if (!password) {

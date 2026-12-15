@@ -1,6 +1,7 @@
 #include "app.h"
 #include "db.h"
 #include "flavor.h"
+#include "themes.h"
 #include "query.h"
 
 #ifdef _WIN32
@@ -14,7 +15,10 @@
 #include <string>
 
 #ifdef SQLMAN_ODBC
+#include "connect.h"
+#include "mongo.h"
 int odbcSelfTest();
+int serverSelfTest(const std::string& url);
 #endif
 
 namespace {
@@ -126,7 +130,9 @@ int main(int argc, char** argv) {
             std::cout << "dbman - console database manager (SQLite and anything with an ODBC driver)\n"
                          "Usage: dbman [database.sqlite]\n"
                          "       dbman \"Driver={...};Server=...;Database=...\"   (an ODBC connection string)\n"
-                         "       dbman --self-test | --self-test-odbc\n\n"
+                         "       dbman postgresql://user@host:5432/db   or   mysql://user@host:3306/db\n"
+                         "       dbman redis://host:6379/0   or   mongodb://user@host:27017/db\n"
+                         "       dbman --self-test | --self-test-odbc | --self-test-mongo | --self-test-server <url>\n\n"
                          "Passwords are asked for and never stored. Arrow keys navigate. Esc goes back.\n";
 #else
             std::cout << "sqliteman - console SQLite manager\n"
@@ -140,6 +146,15 @@ int main(int argc, char** argv) {
         if (arg == "--self-test-odbc") {
             return odbcSelfTest();
         }
+        if (arg == "--self-test-mongo") {
+            std::string report;
+            const bool ok = mongo::selfTest(report);
+            std::cout << report;
+            return ok ? 0 : 1;
+        }
+        if (arg == "--self-test-server" && argc >= 3) {
+            return serverSelfTest(argv[2]);  // postgresql://user@host/db or mysql://user@host/db, DBMAN_TEST_PASSWORD
+        }
 #endif
         if (arg == "--self-test") {
             return selfTest();
@@ -149,6 +164,8 @@ int main(int argc, char** argv) {
         // An ODBC connection string is recognised by its KEY=value pairs.
         if (arg.find('=') != std::string::npos && arg.find(';') != std::string::npos) {
             path = "odbc:" + arg;
+        } else if (const std::string spec = specFromUrl(arg); !spec.empty()) {
+            path = spec;  // postgresql://user@host/db, mysql://user@host/db
         }
 #endif
     }
@@ -156,6 +173,7 @@ int main(int argc, char** argv) {
         std::cerr << kAppName << " needs an interactive terminal (or --self-test / --help).\n";
         return 1;
     }
+    loadSavedTheme();
     App app(path);
     return app.run();
 }

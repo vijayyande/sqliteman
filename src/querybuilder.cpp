@@ -1,9 +1,12 @@
 #include "querybuilder.h"
 
+#include "recent.h"
 #include "widgets.h"
 
 #include <algorithm>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 
 namespace {
 
@@ -20,15 +23,20 @@ const char* const kHelp =
     "  F5 or r  run the query full screen\n"
     "  e  continue in the SQL console\n"
     "  l  set the row limit      u  toggle DISTINCT\n"
+    "  z  undo      y  redo (also Ctrl+Z, Ctrl+Y)\n"
+    "  w  save this query      o  open or delete a saved one\n"
     "  c  clear everything\n\n"
     "Tables pane\n"
     "  arrows move · Space show/hide a column\n"
-    "  f filter · s sort · g aggregate\n"
+    "  f filter · s sort · g aggregate · n name the output column\n"
+    "  * show or hide every column of the table\n"
     "  j change the join · Del remove the table\n\n"
     "Design pane\n"
     "  Space show/hide, or switch AND/OR on a filter\n"
     "  Enter edit a filter · s sort · g aggregate\n"
-    "  [ ] reorder · Del remove";
+    "  n name the output column (AS)\n"
+    "  m add a calculated column, or edit the selected one\n"
+    "  [ ] reorder (this is also the sort order) · Del remove";
 
 QField& ensureField(Query& q, int table, const std::string& column) {
     const int i = q.findField(table, column);
@@ -292,7 +300,11 @@ void drawDesign(Tui& t, const Query& q, View& v, const Rect& r) {
         const Style st = focused && idx == v.item ? theme::CellSel : theme::Base;
         const int y = r.y + 2 + i;
         t.fill({y, cols.x + 1, 1, cols.w - 2}, st);
-        t.text(y, cols.x + 2, q.tables[static_cast<size_t>(f.table)].alias + "." + f.column, st, nameW - 1);
+        std::string label = f.custom() ? "= " + f.expression : q.tables[static_cast<size_t>(f.table)].alias + "." + f.column;
+        if (!f.alias.empty()) {
+            label += "  → " + f.alias;
+        }
+        t.text(y, cols.x + 2, label, st, nameW - 1);
         t.text(y, cols.x + 2 + nameW,
                std::string(f.show ? " ✓   " : " ·   ") + (f.sort == 1 ? "▲    " : f.sort == 2 ? "▼    " : "     ") +
                    aggName(f.agg),
@@ -384,12 +396,132 @@ bool askCondition(Tui& t, const std::string& column, std::string& op, std::strin
     return true;
 }
 
+// ---- saved queries ------------------------------------------------------------------
+//
+// One line per query in the user's config folder: the name, a tab, then Query::serialize().
+
+struct SavedQuery {
+    std::string name;
+    std::string text;
+};
+
+std::vector<SavedQuery> loadSaved() {
+    std::vector<SavedQuery> out;
+    const std::string file = recent::configFile("queries.txt");
+    if (file.empty()) {
+        return out;
+    }
+    std::ifstream in(file, std::ios::binary);
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        const size_t tab = line.find('\t');
+        if (tab != std::string::npos && tab > 0) {
+            out.push_back({line.substr(0, tab), line.substr(tab + 1)});
+        }
+    }
+    return out;
+}
+
+bool storeSaved(const std::vector<SavedQuery>& list) {
+    const std::string file = recent::configFile("queries.txt");
+    if (file.empty()) {
+        return false;
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::path(file).parent_path(), ec);
+    std::ofstream out(file, std::ios::binary | std::ios::trunc);
+    for (const auto& s : list) {
+        out << s.name << '\t' << s.text << '\n';
+    }
+    return static_cast<bool>(out);
+}
+
+void saveQuery(Tui& t, const Query& q) {
+    if (q.tables.empty()) {
+        return;
+    }
+    auto name = inputBox(t, "Save query", "Name:", q.tables.front().name + " query");
+    if (!name) {
+        return;
+    }
+    std::string clean;
+    for (const char c : *name) {
+        clean += (c == '\t' || c == '\n' || c == '\r') ? ' ' : c;
+    }
+    while (!clean.empty() && clean.back() == ' ') {
+        clean.pop_back();
+    }
+    if (clean.empty()) {
+        return;
+    }
+    std::vector<SavedQuery> list = loadSaved();
+    bool replaced = false;
+    for (auto& s : list) {
+        if (s.name == clean) {
+            if (!confirmBox(t, "Replace", "A saved query named \"" + clean + "\" exists. Replace it?")) {
+                return;
+            }
+            s.text = q.serialize();
+            replaced = true;
+        }
+    }
+    if (!replaced) {
+        list.push_back({clean, q.serialize()});
+    }
+    if (!storeSaved(list)) {
+        messageBox(t, "Not saved", "The saved queries file could not be written.", true);
+    }
+}
+
+// Returns true when `q` was replaced.
+bool openSavedQuery(Tui& t, const Db& db, Query& q) {
+    while (true) {
+        std::vector<SavedQuery> list = loadSaved();
+        if (list.empty()) {
+            messageBox(t, "Saved queries", "Nothing saved yet. Press  w  to save the current query.");
+            return false;
+        }
+        std::vector<std::string> names;
+        for (const auto& s : list) {
+            names.push_back(s.name);
+        }
+        const int pick = popupMenu(t, "Saved queries", names);
+        if (pick < 0) {
+            return false;
+        }
+        const int what = popupMenu(t, list[static_cast<size_t>(pick)].name, {"Open", "Delete"});
+        if (what == 1) {
+            if (confirmBox(t, "Delete", "Delete the saved query \"" + list[static_cast<size_t>(pick)].name + "\"?")) {
+                list.erase(list.begin() + pick);
+                storeSaved(list);
+            }
+            continue;
+        }
+        if (what != 0) {
+            continue;
+        }
+        Query loaded;
+        std::string err;
+        if (!Query::deserialize(list[static_cast<size_t>(pick)].text, loaded, db, err)) {
+            messageBox(t, "Cannot open", err, true);
+            continue;
+        }
+        q = std::move(loaded);
+        return true;
+    }
+}
+
 std::optional<std::string> runQueryBuilder(Tui& t, Db& db, Query& q) {
     View v;
     Grid grid;
     std::string lastSql;
     std::vector<Value> lastBinds;
     QueryResult preview;
+    std::vector<std::string> undo;
+    std::vector<std::string> redo;
 
     // Tables may have been changed or dropped since the query was built.
     for (const auto& tb : q.tables) {
@@ -446,11 +578,11 @@ std::optional<std::string> runQueryBuilder(Tui& t, Db& db, Query& q) {
             t.text(res.y + 1, res.x + 2, preview.error, theme::Error, res.w - 4);
         }
 
-        const char* hints = "Tab:pane|a:add table|F5:run|e:to console|F1:help|Esc:back";
+        const char* hints = "Tab:pane|a:add table|F5:run|e:to console|z:undo|w:save|o:open|F1:help|Esc:back";
         if (v.pane == kCanvas) {
-            hints = "Space:show|f:filter|s:sort|g:aggregate|j:join|a:add table|Del:remove|Tab:pane|F5:run|F1:help";
+            hints = "Space:show|f:filter|s:sort|g:aggregate|n:name|*:all|j:join|a:add table|z:undo|w:save|o:open|F1:help";
         } else if (v.pane == kDesign) {
-            hints = "Space:show/AND-OR|Enter:edit|s:sort|g:aggregate|[ ]:reorder|Del:remove|Tab:pane|F1:help";
+            hints = "Space:show/AND-OR|Enter:edit|s:sort|g:aggregate|n:name|m:calc|[ ]:reorder|Del:remove|z:undo|F1:help";
         }
         t.statusBar(hints);
         t.flush();
@@ -460,11 +592,61 @@ std::optional<std::string> runQueryBuilder(Tui& t, Db& db, Query& q) {
         const int nFields = static_cast<int>(q.fields.size());
         const int nFilters = static_cast<int>(q.filters.size());
 
+        // The state before this key, so a change can be undone.
+        const std::string before = q.serialize();
+        bool history = false;  // set by undo and redo themselves
+
         // ---- keys that work in every pane
         if (k.key == Key::Esc || k.isCtrl('c')) {
             return std::nullopt;
         }
-        if (k.key == Key::Tab) {
+        if (k.is('z') || k.isCtrl('z') || k.is('y') || k.isCtrl('y')) {
+            const bool isUndo = k.is('z') || k.isCtrl('z');
+            auto& from = isUndo ? undo : redo;
+            auto& to = isUndo ? redo : undo;
+            history = true;
+            while (!from.empty()) {
+                Query restored;
+                std::string err;
+                const std::string target = from.back();
+                from.pop_back();
+                if (Query::deserialize(target, restored, db, err)) {
+                    to.push_back(before);
+                    q = std::move(restored);
+                    break;
+                }
+            }
+            v.column.resize(q.tables.size(), 0);
+            v.table = std::clamp(v.table, 0, std::max(0, static_cast<int>(q.tables.size()) - 1));
+        } else if (k.is('m') && nTables > 0 && v.pane != kResults) {
+            // A column computed from an SQL expression; on a calculated column it edits that one.
+            QField* target = nullptr;
+            if (v.pane == kDesign && v.item < nFields && q.fields[static_cast<size_t>(v.item)].custom()) {
+                target = &q.fields[static_cast<size_t>(v.item)];
+            }
+            const auto text = inputBox(t, "Calculated column", "SQL expression (e.g. price * qty):",
+                                       target ? target->expression : std::string());
+            if (text && !text->empty()) {
+                if (target) {
+                    target->expression = *text;
+                } else {
+                    QField f;
+                    f.table = -1;
+                    f.expression = *text;
+                    f.alias = "calc";
+                    q.fields.push_back(f);
+                    v.pane = kDesign;
+                    v.item = static_cast<int>(q.fields.size()) - 1;
+                }
+            }
+        } else if (k.is('w')) {
+            saveQuery(t, q);
+        } else if (k.is('o')) {
+            if (openSavedQuery(t, db, q)) {
+                v = View{};
+                v.column.assign(q.tables.size(), 0);
+            }
+        } else if (k.key == Key::Tab) {
             v.pane = (v.pane + 1) % 3;
         } else if (k.key == Key::BackTab) {
             v.pane = (v.pane + 2) % 3;
@@ -549,6 +731,29 @@ std::optional<std::string> runQueryBuilder(Tui& t, Db& db, Query& q) {
                     }
                     q.filters.push_back(f);
                 }
+            } else if (k.is('n')) {
+                const int i = q.findField(v.table, column);
+                const auto name = inputBox(t, "Output name", "Show " + column + " as (empty for the default):",
+                                           i >= 0 ? q.fields[static_cast<size_t>(i)].alias : std::string());
+                if (name) {
+                    QField& f = ensureField(q, v.table, column);
+                    f.alias = *name;
+                    if (f.alias.empty()) {
+                        pruneFields(q);
+                    } else {
+                        f.show = true;
+                    }
+                }
+            } else if (k.is('*')) {
+                bool all = true;
+                for (const auto& c : tb.columns) {
+                    const int i = q.findField(v.table, c.name);
+                    all = all && i >= 0 && q.fields[static_cast<size_t>(i)].show;
+                }
+                for (const auto& c : tb.columns) {
+                    ensureField(q, v.table, c.name).show = !all;
+                }
+                pruneFields(q);
             } else if (k.is('j')) {
                 editJoin(t, q, v.table);
             } else if (k.key == Key::Delete || k.is('x')) {
@@ -585,6 +790,11 @@ std::optional<std::string> runQueryBuilder(Tui& t, Db& db, Query& q) {
                     pruneFields(q);
                 } else if (k.is('g')) {
                     pickAggregate(t, f.agg);
+                } else if (k.is('n')) {
+                    const auto name = inputBox(t, "Output name", "Show this column as (empty for the default):", f.alias);
+                    if (name) {
+                        f.alias = *name;
+                    }
                 } else if (k.is('[') && fi > 0) {
                     std::swap(q.fields[fi], q.fields[fi - 1]);
                     --v.item;
@@ -601,6 +811,17 @@ std::optional<std::string> runQueryBuilder(Tui& t, Db& db, Query& q) {
                 } else if (k.is('g')) {
                     pickAggregate(t, f.agg);
                 }
+            }
+        }
+
+        if (!history) {
+            const std::string after = q.serialize();
+            if (after != before) {
+                undo.push_back(before);
+                if (undo.size() > 100) {
+                    undo.erase(undo.begin());
+                }
+                redo.clear();
             }
         }
     }

@@ -27,6 +27,10 @@ struct QField {
     bool show = true;
     int sort = 0;  // 0 none, 1 ascending, 2 descending
     Agg agg = Agg::None;
+    std::string alias;       // output name (AS); empty keeps the database's own
+    std::string expression;  // a custom SQL expression; then table is -1 and column is empty
+
+    bool custom() const { return !expression.empty(); }
 };
 
 struct QFilter {
@@ -53,6 +57,12 @@ struct Query {
     // With binds, values become ? placeholders. Without, they are written as
     // literals for display and for the SQL console.
     std::string sql(const Db& db, std::vector<Value>* binds, int limitCap = 0) const;
+
+    // A text form that keeps the whole design, for saving and for telling whether it changed.
+    std::string serialize() const;
+    // Rebuilds a saved design; table columns are read from the database again. False with `error` when a
+    // table or column no longer exists.
+    static bool deserialize(const std::string& text, Query& out, const Db& db, std::string& error);
 };
 
 const std::vector<std::string>& filterOperators();

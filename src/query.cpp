@@ -1,6 +1,8 @@
 #include "query.h"
 
 #include <algorithm>
+#include <cctype>
+#include <cstdlib>
 
 namespace {
 
@@ -168,6 +170,14 @@ std::string Query::sql(const Db& db, std::vector<Value>* binds, int limitCap) co
     auto expr = [&](int table, const std::string& column, Agg agg) {
         return agg == Agg::None ? ref(table, column) : std::string(aggName(agg)) + "(" + ref(table, column) + ")";
     };
+    // The SQL of one output field: a column, an aggregate of it, or the user's own expression.
+    auto fieldSql = [&](const QField& f) {
+        if (f.custom()) {
+            const std::string inner = "(" + f.expression + ")";
+            return f.agg == Agg::None ? inner : std::string(aggName(f.agg)) + inner;
+        }
+        return expr(f.table, f.column, f.agg);
+    };
 
     bool grouped = false;
     std::string select;
@@ -175,10 +185,14 @@ std::string Query::sql(const Db& db, std::vector<Value>* binds, int limitCap) co
         if (!f.show) {
             continue;
         }
-        std::string item = expr(f.table, f.column, f.agg);
+        std::string item = fieldSql(f);
         if (f.agg != Agg::None) {
             grouped = true;
-            item += " AS " + db.quote(std::string(aggName(f.agg)) + "_" + f.column);
+        }
+        if (!f.alias.empty()) {
+            item += " AS " + db.quote(f.alias);
+        } else if (f.agg != Agg::None) {
+            item += " AS " + db.quote(std::string(aggName(f.agg)) + "_" + (f.custom() ? "expr" : f.column));
         }
         select += (select.empty() ? "" : ",\n       ") + item;
     }
@@ -253,7 +267,7 @@ std::string Query::sql(const Db& db, std::vector<Value>* binds, int limitCap) co
         std::string by;
         for (const auto& f : fields) {
             if (f.show && f.agg == Agg::None) {
-                by += (by.empty() ? "" : ", ") + ref(f.table, f.column);
+                by += (by.empty() ? "" : ", ") + fieldSql(f);
             }
         }
         if (!by.empty()) {
@@ -266,7 +280,7 @@ std::string Query::sql(const Db& db, std::vector<Value>* binds, int limitCap) co
     std::string order;
     for (const auto& f : fields) {
         if (f.sort != 0) {
-            order += (order.empty() ? "" : ", ") + expr(f.table, f.column, f.agg) + (f.sort == 2 ? " DESC" : " ASC");
+            order += (order.empty() ? "" : ", ") + fieldSql(f) + (f.sort == 2 ? " DESC" : " ASC");
         }
     }
     if (!order.empty()) {
@@ -278,4 +292,172 @@ std::string Query::sql(const Db& db, std::vector<Value>* binds, int limitCap) co
         out += "\nFETCH FIRST " + std::to_string(lim) + " ROWS ONLY";
     }
     return out;
+}
+
+// ---- saving ---------------------------------------------------------------------
+//
+// Records are separated by 0x1e and their fields by 0x1f; text inside a field has those
+// two bytes, line breaks and % written as %XX.
+
+namespace {
+
+std::string esc(const std::string& s) {
+    std::string out;
+    for (const char c : s) {
+        if (c == '%' || c == '\x1e' || c == '\x1f' || c == '\n' || c == '\r') {
+            static const char* hex = "0123456789ABCDEF";
+            out += '%';
+            out += hex[(static_cast<unsigned char>(c) >> 4) & 15];
+            out += hex[static_cast<unsigned char>(c) & 15];
+        } else {
+            out += c;
+        }
+    }
+    return out;
+}
+
+std::string unesc(const std::string& s) {
+    std::string out;
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '%' && i + 2 < s.size() + 0 && std::isxdigit(static_cast<unsigned char>(s[i + 1])) &&
+            std::isxdigit(static_cast<unsigned char>(s[i + 2]))) {
+            out += static_cast<char>(std::stoi(s.substr(i + 1, 2), nullptr, 16));
+            i += 2;
+        } else {
+            out += s[i];
+        }
+    }
+    return out;
+}
+
+std::vector<std::string> split(const std::string& s, char sep) {
+    std::vector<std::string> out;
+    size_t start = 0;
+    while (true) {
+        const size_t end = s.find(sep, start);
+        out.push_back(s.substr(start, end == std::string::npos ? std::string::npos : end - start));
+        if (end == std::string::npos) {
+            return out;
+        }
+        start = end + 1;
+    }
+}
+
+std::string join(const std::vector<std::string>& parts) {
+    std::string out;
+    for (size_t i = 0; i < parts.size(); ++i) {
+        out += (i ? "\x1f" : "") + esc(parts[i]);
+    }
+    return out;
+}
+
+}  // namespace
+
+std::string Query::serialize() const {
+    std::vector<std::string> records;
+    records.push_back(join({"q", distinct ? "1" : "0", std::to_string(limit)}));
+    for (const auto& t : tables) {
+        records.push_back(join({"t", t.name, t.alias, std::to_string(static_cast<int>(t.join)), std::to_string(t.other),
+                                t.otherColumn, t.column}));
+    }
+    for (const auto& f : fields) {
+        records.push_back(join({"f", std::to_string(f.table), f.column, f.show ? "1" : "0", std::to_string(f.sort),
+                                std::to_string(static_cast<int>(f.agg)), f.alias, f.expression}));
+    }
+    for (const auto& f : filters) {
+        records.push_back(join({"r", std::to_string(f.table), f.column, std::to_string(static_cast<int>(f.agg)), f.op,
+                                f.value, f.value2, f.orBefore ? "1" : "0"}));
+    }
+    std::string out;
+    for (size_t i = 0; i < records.size(); ++i) {
+        out += (i ? "\x1e" : "") + records[i];
+    }
+    return out;
+}
+
+bool Query::deserialize(const std::string& text, Query& out, const Db& db, std::string& error) {
+    Query q;
+    auto number = [](const std::vector<std::string>& f, size_t i) {
+        return i < f.size() ? std::atoi(unesc(f[i]).c_str()) : 0;
+    };
+    auto str = [](const std::vector<std::string>& f, size_t i) { return i < f.size() ? unesc(f[i]) : std::string(); };
+    for (const std::string& record : split(text, '\x1e')) {
+        const std::vector<std::string> f = split(record, '\x1f');
+        const std::string kind = str(f, 0);
+        if (kind == "q") {
+            q.distinct = number(f, 1) != 0;
+            q.limit = number(f, 2);
+        } else if (kind == "t") {
+            QTable t;
+            t.name = str(f, 1);
+            t.alias = str(f, 2);
+            t.join = static_cast<JoinType>(std::clamp(number(f, 3), 0, 2));
+            t.other = number(f, 4);
+            t.otherColumn = str(f, 5);
+            t.column = str(f, 6);
+            std::string err;
+            t.columns = db.tableInfo(t.name, err);
+            if (t.columns.empty()) {
+                error = "The table \"" + t.name + "\" is not in this database.";
+                return false;
+            }
+            q.tables.push_back(std::move(t));
+        } else if (kind == "f") {
+            QField fld;
+            fld.table = number(f, 1);
+            fld.column = str(f, 2);
+            fld.show = number(f, 3) != 0;
+            fld.sort = std::clamp(number(f, 4), 0, 2);
+            fld.agg = static_cast<Agg>(std::clamp(number(f, 5), 0, 5));
+            fld.alias = str(f, 6);
+            fld.expression = str(f, 7);
+            q.fields.push_back(std::move(fld));
+        } else if (kind == "r") {
+            QFilter fl;
+            fl.table = number(f, 1);
+            fl.column = str(f, 2);
+            fl.agg = static_cast<Agg>(std::clamp(number(f, 3), 0, 5));
+            fl.op = str(f, 4);
+            fl.value = str(f, 5);
+            fl.value2 = str(f, 6);
+            fl.orBefore = number(f, 7) != 0;
+            q.filters.push_back(std::move(fl));
+        } else if (!kind.empty()) {
+            error = "This saved query comes from a newer version.";
+            return false;
+        }
+    }
+    // Every reference must still point at something that exists.
+    const int n = static_cast<int>(q.tables.size());
+    auto hasColumn = [&](int table, const std::string& column) {
+        if (table < 0 || table >= n) {
+            return false;
+        }
+        for (const auto& c : q.tables[static_cast<size_t>(table)].columns) {
+            if (c.name == column) {
+                return true;
+            }
+        }
+        return false;
+    };
+    for (const auto& t : q.tables) {
+        if (t.other < 0 || t.other >= n) {
+            error = "The saved joins are damaged.";
+            return false;
+        }
+    }
+    for (const auto& f : q.fields) {
+        if (!f.custom() && !hasColumn(f.table, f.column)) {
+            error = "The column \"" + f.column + "\" no longer exists.";
+            return false;
+        }
+    }
+    for (const auto& f : q.filters) {
+        if (!hasColumn(f.table, f.column)) {
+            error = "The column \"" + f.column + "\" no longer exists.";
+            return false;
+        }
+    }
+    out = std::move(q);
+    return true;
 }

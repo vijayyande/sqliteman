@@ -530,7 +530,7 @@ void Tui::box(const Rect& r, const std::string& title, const Style& border, cons
 }
 
 void Tui::shadow(const Rect& r) {
-    const Style dark{238, 232, 0};
+    const Style dark = theme::Shadow;
     auto darken = [&](int y, int x) {
         if (y >= 0 && y < rows_ && x >= 0 && x < cols_) {
             back_[static_cast<size_t>(y) * static_cast<size_t>(cols_) + static_cast<size_t>(x)].style = dark;

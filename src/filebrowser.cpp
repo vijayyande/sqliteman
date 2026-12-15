@@ -295,7 +295,7 @@ std::optional<std::string> browseForDatabase(Tui& t, const std::string& startDir
             if (e.isDir) {
                 st = theme::Accent;
             } else if (e.isDatabase) {
-                st = Style{114, 234, kBold};
+                st = theme::DbFile;
             }
             if (hi) {
                 st = theme::CellSel;

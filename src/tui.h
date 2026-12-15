@@ -53,35 +53,47 @@ struct Style {
 };
 
 namespace theme {
-const Style Base{252, 234, 0};
-const Style Muted{244, 234, 0};
-const Style Accent{81, 234, kBold};
-const Style Title{231, 25, kBold};
-const Style TitleSub{153, 25, 0};
-const Style Status{250, 237, 0};
-const Style StatusKey{231, 60, kBold};
-const Style Border{240, 234, 0};
-const Style BorderFocus{81, 234, kBold};
-const Style Header{117, 236, kBold};
-const Style Row{252, 234, 0};
-const Style RowAlt{252, 235, 0};
-const Style RowSel{231, 238, 0};
-const Style CellSel{16, 81, kBold};
-const Style Null{242, 234, 0};
-const Style Panel{252, 236, 0};
-const Style PanelMuted{245, 236, 0};
-const Style PanelAccent{81, 236, kBold};
-const Style Input{231, 239, 0};
-const Style InputFocus{231, 24, 0};
-const Style Button{252, 240, 0};
-const Style ButtonFocus{16, 81, kBold};
-const Style Danger{231, 124, kBold};
-const Style Ok{114, 236, kBold};
-const Style Warn{221, 236, kBold};
-const Style Error{210, 236, kBold};
-const Style SqlKeyword{75, 236, kBold};
-const Style SqlString{150, 236, 0};
-const Style SqlNumber{215, 236, 0};
+inline Style Base{252, 234, 0};
+inline Style Muted{244, 234, 0};
+inline Style Accent{81, 234, kBold};
+inline Style Title{231, 25, kBold};
+inline Style TitleSub{153, 25, 0};
+inline Style Status{250, 237, 0};
+inline Style StatusKey{231, 60, kBold};
+inline Style Border{240, 234, 0};
+inline Style BorderFocus{81, 234, kBold};
+inline Style Header{117, 236, kBold};
+inline Style Row{252, 234, 0};
+inline Style RowAlt{252, 235, 0};
+inline Style RowSel{231, 238, 0};
+inline Style CellSel{16, 81, kBold};
+inline Style Null{242, 234, 0};
+inline Style Panel{252, 236, 0};
+inline Style PanelMuted{245, 236, 0};
+inline Style PanelAccent{81, 236, kBold};
+inline Style Input{231, 239, 0};
+inline Style InputFocus{231, 24, 0};
+inline Style Button{252, 240, 0};
+inline Style ButtonFocus{16, 81, kBold};
+inline Style Danger{231, 124, kBold};
+inline Style Ok{114, 236, kBold};
+inline Style Warn{221, 236, kBold};
+inline Style Error{210, 236, kBold};
+inline Style SqlKeyword{75, 236, kBold};
+inline Style SqlString{150, 236, 0};
+inline Style SqlNumber{215, 236, 0};
+inline Style DbFile{114, 234, kBold};
+inline Style Shadow{238, 232, 0};
+inline int Logo[6] = {81, 75, 69, 63, 57, 51};
+
+struct ThemeInfo {
+    const char* name;
+    const char* description;
+};
+// The built-in colour schemes, and switching between them (applyTheme returns false for an unknown name).
+const std::vector<ThemeInfo>& themes();
+bool applyTheme(const std::string& name);
+const std::string& currentTheme();
 }  // namespace theme
 
 struct Rect {

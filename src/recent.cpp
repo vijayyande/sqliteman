@@ -12,18 +12,22 @@ namespace {
 
 constexpr size_t kMaxEntries = 10;
 
-fs::path listFile() {
+fs::path configPath(const char* name) {
 #ifdef _WIN32
     const char* base = std::getenv("APPDATA");
-    return base && *base ? fs::path(base) / "sqliteman" / "recent.txt" : fs::path();
+    return base && *base ? fs::path(base) / "sqliteman" / name : fs::path();
 #else
     const char* config = std::getenv("XDG_CONFIG_HOME");
     if (config && *config) {
-        return fs::path(config) / "sqliteman" / "recent.txt";
+        return fs::path(config) / "sqliteman" / name;
     }
     const char* home = std::getenv("HOME");
-    return home && *home ? fs::path(home) / ".config" / "sqliteman" / "recent.txt" : fs::path();
+    return home && *home ? fs::path(home) / ".config" / "sqliteman" / name : fs::path();
 #endif
+}
+
+fs::path listFile() {
+    return configPath("recent.txt");
 }
 
 void save(const std::vector<std::string>& entries) {
@@ -42,6 +46,10 @@ void save(const std::vector<std::string>& entries) {
 }  // namespace
 
 namespace recent {
+
+std::string configFile(const char* name) {
+    return configPath(name).string();
+}
 
 std::vector<std::string> load() {
     std::vector<std::string> out;
@@ -88,19 +96,55 @@ void add(const std::string& path) {
     }
 }
 
-void addConnection(const std::string& connectionString) {
-    addEntry("odbc:" + connectionString);
+void addConnection(const std::string& spec) {
+    addEntry(spec);
 }
 
 bool isConnection(const std::string& entry) {
-    return entry.rfind("odbc:", 0) == 0;
+    for (const char* prefix : {"odbc:", "pg:", "mysql:", "redis:", "mongo:"}) {
+        if (entry.rfind(prefix, 0) == 0) {
+            return true;
+        }
+    }
+    return false;
 }
 
 std::string connectionString(const std::string& entry) {
-    return isConnection(entry) ? entry.substr(5) : std::string();
+    return isConnection(entry) ? entry : std::string();
 }
 
-std::string connectionLabel(const std::string& text) {
+std::string connectionLabel(const std::string& spec) {
+    std::string text = spec;
+    const bool native = spec.rfind("pg:", 0) == 0 || spec.rfind("mysql:", 0) == 0 || spec.rfind("redis:", 0) == 0 ||
+                        spec.rfind("mongo:", 0) == 0;
+    if (native) {
+        const std::string product = spec[0] == 'p' ? "PostgreSQL" : spec[0] == 'r' ? "Redis" : spec[1] == 'y' ? "MySQL/MariaDB" : "MongoDB";
+        std::string host;
+        std::string database;
+        std::string rest = spec.substr(spec.find(':') + 1);
+        size_t i = 0;
+        while (i < rest.size()) {
+            size_t end = rest.find(';', i);
+            if (end == std::string::npos) {
+                end = rest.size();
+            }
+            const std::string part = rest.substr(i, end - i);
+            const size_t eq = part.find('=');
+            if (eq != std::string::npos) {
+                if (part.compare(0, eq, "host") == 0) {
+                    host = part.substr(eq + 1);
+                } else if (part.compare(0, eq, "database") == 0) {
+                    database = part.substr(eq + 1);
+                }
+            }
+            i = end + 1;
+        }
+        return product + (host.empty() ? "" : " · " + host) +
+               (database.empty() ? "" : " · " + database);
+    }
+    if (spec.rfind("odbc:", 0) == 0) {
+        text = spec.substr(5);
+    }
     std::string driver;
     std::string dsn;
     std::string server;

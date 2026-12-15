@@ -18,6 +18,7 @@ private:
     bool openPath(const std::string& path);
     bool adopt(std::unique_ptr<Db> db, const std::string& recentEntry);
     bool connectServer();
+    void connectNoSql(const std::string& spec);
     bool openConnection(const std::string& connectionString);
     std::vector<std::string> recentEntries() const;
     bool chooseDatabase();
