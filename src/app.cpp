@@ -2,6 +2,7 @@
 
 #include "filebrowser.h"
 #include "flavor.h"
+#include "tabledialog.h"
 #include "themes.h"
 #include "querybuilder.h"
 #include "recent.h"
@@ -837,90 +838,38 @@ void App::browseRows(const std::string& table) {
 }
 
 bool App::askColumn(TableCreateColumn& col, bool forNewTable) {
-    const auto name = inputBox(tui_, "Add column", "Column name:");
-    if (!name || name->empty()) {
+    TableDialogOptions options;
+    options.title = "Add column";
+    options.askName = false;
+    options.forNewTable = forNewTable;
+    options.maxColumns = 1;
+    options.types = kTypes;
+    std::string unused;
+    std::vector<TableCreateColumn> cols;
+    if (!tableDialog(tui_, options, unused, cols) || cols.empty()) {
         return false;
     }
-    if (!Db::validIdent(*name)) {
-        messageBox(tui_, "Invalid name", "Use letters, digits and _, starting with a letter or _.", true);
-        return false;
-    }
-    col.name = *name;
-    const int type = popupMenu(tui_, "Column type", kTypes, 1);
-    if (type < 0) {
-        return false;
-    }
-    if (type == static_cast<int>(kTypes.size()) - 1) {
-        const auto custom = inputBox(tui_, "Custom type", "SQLite type:", "TEXT");
-        if (!custom || custom->empty()) {
-            return false;
-        }
-        col.type = *custom;
-    } else {
-        col.type = kTypes[static_cast<size_t>(type)];
-    }
-    // ALTER TABLE cannot add a primary key or a unique column.
-    if (forNewTable) {
-        col.primaryKey = confirmBox(tui_, "Primary key", "Make " + col.name + " part of the PRIMARY KEY?", true);
-    }
-    col.notNull = confirmBox(tui_, "NOT NULL", "Require a value (NOT NULL) for " + col.name + "?", true);
-    if (forNewTable && !col.primaryKey) {
-        col.unique = confirmBox(tui_, "UNIQUE", "Require unique values?", true);
-    }
-    const auto def = inputBox(tui_, "Default", "Default value (empty = none):");
-    if (!def) {
-        return false;
-    }
-    col.defaultValue = formatDefault(*def);
+    col = cols[0];
+    col.defaultValue = formatDefault(col.defaultValue);
     return true;
 }
 
 void App::createTableWizard() {
-    const auto name = inputBox(tui_, "Create table", "Table name:");
-    if (!name || name->empty()) {
-        return;
-    }
+    TableDialogOptions options;
+    options.title = "Create table";
+    options.types = kTypes;
+    std::string name;
     std::vector<TableCreateColumn> cols;
-    int sel = 0;
-    while (true) {
-        std::vector<std::string> items;
-        for (const auto& c : cols) {
-            std::string line = c.name + "  " + c.type;
-            if (c.primaryKey) {
-                line += "  PK";
-            }
-            if (c.notNull) {
-                line += "  NOT NULL";
-            }
-            if (c.unique) {
-                line += "  UNIQUE";
-            }
-            items.push_back(line);
+    while (tableDialog(tui_, options, name, cols)) {
+        std::vector<TableCreateColumn> sql = cols;  // `cols` keeps what was typed, in case the table cannot be made
+        for (auto& c : sql) {
+            c.defaultValue = formatDefault(c.defaultValue);
         }
-        const int add = static_cast<int>(items.size());
-        items.emplace_back("+ Add column");
-        items.emplace_back("✓ Create table");
-        sel = popupMenu(tui_, "Columns for " + *name, items, sel);
-        if (sel < 0) {
-            if (cols.empty() || confirmBox(tui_, "Cancel", "Discard this new table?", true)) {
-                return;
-            }
-            sel = 0;
-        } else if (sel == add) {
-            TableCreateColumn col;
-            if (askColumn(col, true)) {
-                cols.push_back(std::move(col));
-                sel = static_cast<int>(cols.size());
-            }
-        } else if (sel == add + 1) {
-            std::string err;
-            if (db_->createTable(*name, cols, err)) {
-                return;
-            }
-            messageBox(tui_, "Create failed", err, true);
-        } else if (confirmBox(tui_, "Remove column", "Remove " + cols[static_cast<size_t>(sel)].name + "?", true)) {
-            cols.erase(cols.begin() + sel);
+        std::string err;
+        if (db_->createTable(name, sql, err)) {
+            return;
         }
+        messageBox(tui_, "Create failed", err, true);
     }
 }
 

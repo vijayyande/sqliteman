@@ -50,6 +50,23 @@ std::optional<std::string> inputBox(Tui& t, const std::string& title, const std:
                                     const std::string& initial = {}, bool secret = false);
 std::optional<std::string> editorBox(Tui& t, const std::string& title, const std::string& initial);
 
+// ---- connection form ------------------------------------------------------
+
+struct ConnField {
+    std::string label;
+    std::string value;
+    bool secret = false;   // shown as stars
+    std::string hint;      // explained on the bottom line while the field has the cursor
+};
+
+// Tries a connection with the values entered; true when it worked. `message` is shown either way.
+using ConnTest = std::function<bool(const std::vector<ConnField>&, std::string& message)>;
+
+// Every parameter on one screen, with a Test button. Returns true when the user chose Connect (the
+// fields hold the values), false on Cancel. `focus` is the field that starts with the cursor.
+bool connectionForm(Tui& t, const std::string& title, std::vector<ConnField>& fields, const ConnTest& test,
+                    size_t focus = 0);
+
 // ---- row editor dialog ----------------------------------------------------
 
 enum class FieldState { UseDefault, Null, Text };

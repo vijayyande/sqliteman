@@ -190,66 +190,71 @@ bool parseNative(const std::string& spec, bool& pg, NativeTarget& t) {
     return true;
 }
 
-std::unique_ptr<Db> openNative(Tui& t, bool pg, const NativeTarget& target, std::string& saved) {
-    std::string err;
-    auto db = pg ? openPostgres(target, err) : openMySql(target, err);
-    if (!db) {
-        messageBox(t, "Cannot connect", err, true);
-        return nullptr;
-    }
-    saved = nativeSpec(pg, target);
-    return db;
-}
-
-std::unique_ptr<Db> nativeDialog(Tui& t, bool pg, std::string& saved) {
+// One screen for host, port, database, user and password, with a Test button. `focusPassword` is for a saved
+// connection, whose password is not stored.
+std::unique_ptr<Db> nativeForm(Tui& t, bool pg, NativeTarget target, std::string& saved, bool focusPassword) {
     const std::string title = pg ? "PostgreSQL" : "MySQL / MariaDB";
-    NativeTarget target;
-    const auto host = inputBox(t, title, "Server host", "localhost");
-    if (!host || host->empty()) {
-        return nullptr;
+    std::vector<ConnField> fields = {
+        {"Server host", target.host.empty() ? "localhost" : target.host, false, "Name or address of the server"},
+        {"Port", target.port.empty() ? (pg ? "5432" : "3306") : target.port, false, "Empty for the default"},
+        {"Database", target.database, false, pg ? "The database to open" : "Empty to list every database"},
+        {"User name", target.user.empty() ? (pg ? "postgres" : "root") : target.user, false, ""},
+        {"Password", "", true, "Empty for none. Never saved"},
+    };
+    auto build = [](const std::vector<ConnField>& f) {
+        NativeTarget n;
+        n.host = f[0].value;
+        n.port = f[1].value;
+        n.database = f[2].value;
+        n.user = f[3].value;
+        n.password = f[4].value;
+        return n;
+    };
+    const ConnTest test = [&](const std::vector<ConnField>& f, std::string& message) {
+        auto db = pg ? openPostgres(build(f), message) : openMySql(build(f), message);
+        if (!db) {
+            return false;
+        }
+        message = "Connected to " + db->path();
+        return true;
+    };
+    while (connectionForm(t, title, fields, test, focusPassword ? 4 : 0)) {
+        const NativeTarget chosen = build(fields);
+        if (chosen.host.empty()) {
+            messageBox(t, "Cannot connect", "Enter the server host.", true);
+            continue;
+        }
+        std::string err;
+        auto db = pg ? openPostgres(chosen, err) : openMySql(chosen, err);
+        if (db) {
+            NativeTarget keep = chosen;
+            keep.password.clear();
+            saved = nativeSpec(pg, keep);
+            return db;
+        }
+        messageBox(t, "Cannot connect", err, true);
+        focusPassword = false;
     }
-    target.host = *host;
-    const auto port = inputBox(t, title, "Port", pg ? "5432" : "3306");
-    if (!port) {
-        return nullptr;
-    }
-    target.port = *port;
-    const auto database = inputBox(t, title, pg ? "Database" : "Database (empty to list every database)");
-    if (!database) {
-        return nullptr;
-    }
-    target.database = *database;
-    const auto user = inputBox(t, title, "User name", pg ? "postgres" : "root");
-    if (!user) {
-        return nullptr;
-    }
-    target.user = *user;
-    const auto password = inputBox(t, title, "Password (empty for none)", {}, true);
-    if (!password) {
-        return nullptr;
-    }
-    target.password = *password;
-    return openNative(t, pg, target, saved);
+    return nullptr;
 }
 
-// Asks for the missing details of a driver and builds the connection string.
-std::optional<std::string> driverDetails(Tui& t, const std::string& driver) {
-    std::string conn = "Driver={" + driver + "};";
-    std::string fileKey;
-    if (fileBased(driver, fileKey)) {
-        const auto file = inputBox(t, driver, "Database file or folder");
-        if (!file || file->empty()) {
-            return std::nullopt;
-        }
-        return conn + fileKey + "=" + braced(*file) + ";";
+// Opens `conn` for the Test button and for real; the message says what happened.
+bool testOdbc(const std::string& conn, std::string& message) {
+    OdbcDatabase db;
+    if (!db.open(conn, message)) {
+        return false;
     }
+    message = "Connected to " + db.path();
+    return true;
+}
+
+// The details of a driver on one screen, with a Test button.
+std::unique_ptr<Db> driverForm(Tui& t, const std::string& driver, std::string& saved) {
+    std::string fileKey;
+    const bool file = fileBased(driver, fileKey);
     const std::string d = lower(driver);
     const bool oracle = d.find("oracle") != std::string::npos;
     const bool sqlServer = d.find("sql server") != std::string::npos;
-    const auto host = inputBox(t, driver, oracle ? "Host (or TNS name)" : "Server host", "localhost");
-    if (!host || host->empty()) {
-        return std::nullopt;
-    }
     std::string defaultPort;
     if (d.find("postgres") != std::string::npos) {
         defaultPort = "5432";
@@ -262,46 +267,104 @@ std::optional<std::string> driverDetails(Tui& t, const std::string& driver) {
     } else if (d.find("db2") != std::string::npos) {
         defaultPort = "50000";
     }
-    const auto port = inputBox(t, driver, "Port (empty for the default)", defaultPort);
-    if (!port) {
-        return std::nullopt;
-    }
-    const auto database = inputBox(t, driver, oracle ? "Service name" : "Database (empty for the default)");
-    if (!database) {
-        return std::nullopt;
-    }
-    const auto user = inputBox(t, driver, "User name (empty for a trusted/integrated login)");
-    if (!user) {
-        return std::nullopt;
-    }
-    if (oracle) {
-        conn += "DBQ=" + braced(*host + (port->empty() ? "" : ":" + *port) + (database->empty() ? "" : "/" + *database)) + ";";
-    } else if (sqlServer) {
-        conn += "Server=" + braced(*host + (port->empty() ? "" : "," + *port)) + ";";
-        if (!database->empty()) {
-            conn += "Database=" + braced(*database) + ";";
-        }
+    std::vector<ConnField> fields;
+    if (file) {
+        fields = {{"Database file or folder", "", false, "The path of the file (or folder) to open"}};
     } else {
-        conn += "Server=" + braced(*host) + ";";
-        if (!port->empty()) {
-            conn += "Port=" + *port + ";";
-        }
-        if (!database->empty()) {
-            conn += "Database=" + braced(*database) + ";";
-        }
+        fields = {{oracle ? "Host (or TNS name)" : "Server host", "localhost", false, ""},
+                  {"Port", defaultPort, false, "Empty for the default"},
+                  {oracle ? "Service name" : "Database", "", false, "Empty for the default"},
+                  {"User name", "", false, "Empty for a trusted / integrated login"},
+                  {"Password", "", true, "Never saved"}};
     }
-    if (user->empty()) {
-        if (sqlServer) {
-            conn += "Trusted_Connection=Yes;";
+    auto build = [&](const std::vector<ConnField>& f) {
+        std::string conn = "Driver={" + driver + "};";
+        if (file) {
+            return conn + fileKey + "=" + braced(f[0].value) + ";";
+        }
+        const std::string& host = f[0].value;
+        const std::string& port = f[1].value;
+        const std::string& database = f[2].value;
+        const std::string& user = f[3].value;
+        if (oracle) {
+            conn += "DBQ=" + braced(host + (port.empty() ? "" : ":" + port) + (database.empty() ? "" : "/" + database)) + ";";
+        } else if (sqlServer) {
+            conn += "Server=" + braced(host + (port.empty() ? "" : "," + port)) + ";";
+            if (!database.empty()) {
+                conn += "Database=" + braced(database) + ";";
+            }
+        } else {
+            conn += "Server=" + braced(host) + ";";
+            if (!port.empty()) {
+                conn += "Port=" + port + ";";
+            }
+            if (!database.empty()) {
+                conn += "Database=" + braced(database) + ";";
+            }
+        }
+        if (user.empty()) {
+            return sqlServer ? conn + "Trusted_Connection=Yes;" : conn;
+        }
+        conn += "UID=" + braced(user) + ";";
+        return f[4].value.empty() ? conn : conn + "PWD=" + braced(f[4].value) + ";";
+    };
+    const ConnTest test = [&](const std::vector<ConnField>& f, std::string& message) { return testOdbc(build(f), message); };
+    while (connectionForm(t, driver, fields, test)) {
+        const std::string conn = build(fields);
+        auto db = std::make_unique<OdbcDatabase>();
+        std::string err;
+        if (db->open(conn, err)) {
+            saved = "odbc:" + withoutPassword(conn);
+            return db;
+        }
+        messageBox(t, "Cannot connect", err, true);
+    }
+    return nullptr;
+}
+
+// A configured data source: only a login is needed.
+std::unique_ptr<Db> dsnForm(Tui& t, const std::string& dsn, std::string& saved) {
+    std::vector<ConnField> fields = {{"User name", "", false, "Empty to use what the data source stores"},
+                                     {"Password", "", true, "Never saved"}};
+    auto build = [&](const std::vector<ConnField>& f) {
+        std::string conn = "DSN=" + braced(dsn) + ";";
+        if (!f[0].value.empty()) {
+            conn += "UID=" + braced(f[0].value) + ";";
+            if (!f[1].value.empty()) {
+                conn += "PWD=" + braced(f[1].value) + ";";
+            }
         }
         return conn;
+    };
+    const ConnTest test = [&](const std::vector<ConnField>& f, std::string& message) { return testOdbc(build(f), message); };
+    while (connectionForm(t, "Data source " + dsn, fields, test)) {
+        const std::string conn = build(fields);
+        auto db = std::make_unique<OdbcDatabase>();
+        std::string err;
+        if (db->open(conn, err)) {
+            saved = "odbc:" + withoutPassword(conn);
+            return db;
+        }
+        messageBox(t, "Cannot connect", err, true);
     }
-    conn += "UID=" + braced(*user) + ";";
-    const auto password = inputBox(t, driver, "Password for " + *user, {}, true);
-    if (!password) {
-        return std::nullopt;
+    return nullptr;
+}
+
+// A connection string typed in full.
+std::unique_ptr<Db> stringForm(Tui& t, std::string& saved) {
+    std::vector<ConnField> fields = {
+        {"Connection string", "", false, "For example  Driver={PostgreSQL Unicode};Server=host;Database=db;UID=me;PWD=…"}};
+    const ConnTest test = [](const std::vector<ConnField>& f, std::string& message) { return testOdbc(f[0].value, message); };
+    while (connectionForm(t, "ODBC connection string", fields, test)) {
+        auto db = std::make_unique<OdbcDatabase>();
+        std::string err;
+        if (!fields[0].value.empty() && db->open(fields[0].value, err)) {
+            saved = "odbc:" + withoutPassword(fields[0].value);
+            return db;
+        }
+        messageBox(t, "Cannot connect", fields[0].value.empty() ? "Enter a connection string." : err, true);
     }
-    return conn + "PWD=" + braced(*password) + ";";
+    return nullptr;
 }
 
 }  // namespace
@@ -423,42 +486,17 @@ std::unique_ptr<Db> connectDialog(Tui& t, std::string& saved) {
             return nullptr;
         }
         const size_t pick = static_cast<size_t>(selected);
+        std::unique_ptr<Db> db;
         if (pick < 2) {
-            if (auto db = nativeDialog(t, pick == 0, saved)) {
-                return db;
-            }
-            continue;
-        }
-        const size_t odbcPick = pick - 2;
-        std::string conn;
-        if (odbcPick < sources.size()) {
-            const std::string& dsn = sources[odbcPick].name;
-            const auto user = inputBox(t, dsn, "User name (empty to use what the data source stores)");
-            if (!user) {
-                continue;
-            }
-            conn = "DSN=" + braced(dsn) + ";";
-            if (!user->empty()) {
-                const auto password = inputBox(t, dsn, "Password for " + *user, {}, true);
-                if (!password) {
-                    continue;
-                }
-                conn += "UID=" + braced(*user) + ";PWD=" + braced(*password) + ";";
-            }
-        } else if (odbcPick < sources.size() + drivers.size()) {
-            const auto details = driverDetails(t, drivers[odbcPick - sources.size()].name);
-            if (!details) {
-                continue;
-            }
-            conn = *details;
+            db = nativeForm(t, pick == 0, NativeTarget{}, saved, false);
+        } else if (pick - 2 < sources.size()) {
+            db = dsnForm(t, sources[pick - 2].name, saved);
+        } else if (pick - 2 < sources.size() + drivers.size()) {
+            db = driverForm(t, drivers[pick - 2 - sources.size()].name, saved);
         } else {
-            const auto typed = inputBox(t, "Connection string", "For example  Driver={PostgreSQL Unicode};Server=host;Database=db;UID=me;PWD=…");
-            if (!typed || typed->empty()) {
-                continue;
-            }
-            conn = *typed;
+            db = stringForm(t, saved);
         }
-        if (auto db = tryConnect(t, conn, saved)) {
+        if (db) {
             return db;
         }
     }
@@ -468,22 +506,28 @@ std::unique_ptr<Db> reconnect(Tui& t, const std::string& spec, std::string& save
     bool pg = false;
     NativeTarget target;
     if (parseNative(spec, pg, target)) {
-        const auto password = inputBox(t, "Password", "Password for " + (target.user.empty() ? std::string("this connection") : target.user) + " (empty for none)", {}, true);
-        if (!password) {
-            return nullptr;
-        }
-        target.password = *password;
-        return openNative(t, pg, target, saved);
+        return nativeForm(t, pg, target, saved, true);  // the form is filled in; only the password is missing
     }
     std::string conn = spec.rfind("odbc:", 0) == 0 ? spec.substr(5) : spec;
     if (hasUser(conn) && !hasPassword(conn)) {
-        const auto password = inputBox(t, "Password", "Password for this connection (empty for none)", {}, true);
-        if (!password) {
-            return nullptr;
+        std::vector<ConnField> fields = {{"Connection", withoutPassword(conn), false, "Edit it if it changed"},
+                                         {"Password", "", true, "Empty for none. Never saved"}};
+        auto build = [](const std::vector<ConnField>& f) {
+            return f[1].value.empty() ? f[0].value : f[0].value + (f[0].value.empty() || f[0].value.back() == ';' ? "" : ";") +
+                                                         "PWD=" + braced(f[1].value) + ";";
+        };
+        const ConnTest test = [&](const std::vector<ConnField>& f, std::string& message) { return testOdbc(build(f), message); };
+        while (connectionForm(t, "Connect", fields, test, 1)) {
+            const std::string full = build(fields);
+            auto db = std::make_unique<OdbcDatabase>();
+            std::string err;
+            if (db->open(full, err)) {
+                saved = "odbc:" + withoutPassword(full);
+                return db;
+            }
+            messageBox(t, "Cannot connect", err, true);
         }
-        if (!password->empty()) {
-            conn += "PWD=" + braced(*password) + ";";
-        }
+        return nullptr;
     }
     return tryConnect(t, conn, saved);
 }

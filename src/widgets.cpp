@@ -807,3 +807,153 @@ void Grid::draw(Tui& t, const Rect& r, const std::vector<std::string>& columns,
         t.text(r.y, r.x + numW, "◀", theme::Header);
     }
 }
+
+// ---- connection form ------------------------------------------------------
+
+bool connectionForm(Tui& t, const std::string& title, std::vector<ConnField>& fields, const ConnTest& test,
+                    size_t focus) {
+    Backdrop back(t);
+    const size_t n = fields.size();
+    std::vector<TextBuffer> buffers(n);
+    int labelW = 10;
+    for (size_t i = 0; i < n; ++i) {
+        buffers[i].set(fields[i].value);
+        labelW = std::max(labelW, Tui::width(fields[i].label));
+    }
+    // 0..n-1 are the fields, then the buttons Test, Connect and Cancel.
+    size_t at = std::min(focus, n);
+    if (n == 0) {
+        at = 0;
+    }
+    std::string status;
+    bool statusOk = false;
+    const size_t total = n + 3;
+
+    auto sync = [&]() {
+        for (size_t i = 0; i < n; ++i) {
+            fields[i].value = buffers[i].text;
+        }
+    };
+    auto render = [&]() {
+        back.draw();
+        const Rect r = centered(t, static_cast<int>(n) + 10, 74);
+        drawDialog(t, r, title);
+        const int inputX = r.x + 3 + labelW + 2;
+        const int inputW = std::max(8, r.w - (inputX - r.x) - 3);
+        for (size_t i = 0; i < n; ++i) {
+            const int y = r.y + 2 + static_cast<int>(i);
+            const bool here = at == i;
+            t.text(y, r.x + 3, fields[i].label, here ? theme::PanelAccent : theme::Panel, labelW);
+            if (fields[i].secret) {
+                TextBuffer mask;
+                size_t chars = 0;
+                for (const unsigned char c : buffers[i].text) {
+                    chars += (c & 0xC0) != 0x80;
+                }
+                mask.set(std::string(chars, '*'));
+                mask.draw(t, {y, inputX, 1, inputW}, here ? theme::InputFocus : theme::Input, here);
+            } else {
+                buffers[i].draw(t, {y, inputX, 1, inputW}, here ? theme::InputFocus : theme::Input, here);
+            }
+        }
+        const int buttonY = r.y + static_cast<int>(n) + 3;
+        drawButton(t, buttonY, r.x + 3 + labelW + 2, "Test", at == n);
+        drawButton(t, buttonY, r.x + 3 + labelW + 12, "Connect", at == n + 1);
+        drawButton(t, buttonY, r.x + 3 + labelW + 25, "Cancel", at == n + 2);
+
+        if (!status.empty()) {
+            // One paragraph, wrapped at word boundaries into at most three lines.
+            std::string flat;
+            for (const char c : status) {
+                flat += (c == '\n' || c == '\r' || c == '\t') ? ' ' : c;
+            }
+            std::vector<std::string> lines;
+            const size_t width = static_cast<size_t>(std::max(20, r.w - 10));
+            size_t pos = 0;
+            while (pos < flat.size() && lines.size() < 3) {
+                while (pos < flat.size() && flat[pos] == ' ') {
+                    ++pos;
+                }
+                size_t end = std::min(flat.size(), pos + width);
+                if (end < flat.size()) {
+                    const size_t space = flat.rfind(' ', end);
+                    if (space != std::string::npos && space > pos) {
+                        end = space;
+                    }
+                }
+                std::string line = flat.substr(pos, end - pos);
+                pos = end;
+                if (lines.size() == 2 && pos < flat.size()) {
+                    line = Tui::clip(line, static_cast<int>(width) - 1) + "…";
+                }
+                lines.push_back(line);
+            }
+            for (size_t i = 0; i < lines.size(); ++i) {
+                const std::string text = (i == 0 ? (statusOk ? "✓ " : "✗ ") : "  ") + lines[i];
+                t.text(r.y + static_cast<int>(n) + 5 + static_cast<int>(i), r.x + 3, text,
+                       statusOk ? theme::Ok : theme::Error, r.w - 6);
+            }
+        }
+        const std::string hint = at < n && !fields[at].hint.empty() ? fields[at].hint
+                                                                     : "Tab next · Ctrl+T test · Enter on Connect · Esc cancel";
+        t.text(r.y + r.h - 2, r.x + 3, hint, theme::PanelMuted, r.w - 6);
+        t.flush();
+    };
+    auto runTest = [&]() {
+        if (!test) {
+            return;
+        }
+        sync();
+        status = "Testing the connection…";
+        statusOk = true;
+        render();  // show the notice first: the test blocks until the server answers
+        statusOk = test(fields, status);
+    };
+
+    while (true) {
+        render();
+
+        const KeyEvent k = t.readKey();
+        if (k.key == Key::Resize) {
+            continue;
+        }
+        if (k.key == Key::Esc || k.isCtrl('c')) {
+            return false;
+        }
+        if (k.isCtrl('t') || k.key == Key::F5) {
+            runTest();
+            continue;
+        }
+        if (k.key == Key::Tab || k.key == Key::Down) {
+            at = (at + 1) % total;
+            continue;
+        }
+        if (k.key == Key::BackTab || k.key == Key::Up) {
+            at = (at + total - 1) % total;
+            continue;
+        }
+        if (at >= n) {
+            if (k.key == Key::Left && at > n) {
+                --at;
+            } else if (k.key == Key::Right && at + 1 < total) {
+                ++at;
+            } else if (k.key == Key::Enter) {
+                if (at == n) {
+                    runTest();
+                } else if (at == n + 1) {
+                    sync();
+                    return true;
+                } else {
+                    return false;
+                }
+            }
+            continue;
+        }
+        if (k.key == Key::Enter) {
+            at = at + 1 < n ? at + 1 : n + 1;  // after the last field the next stop is Connect
+            continue;
+        }
+        buffers[at].handle(k);
+        status.clear();
+    }
+}

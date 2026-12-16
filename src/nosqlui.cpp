@@ -619,70 +619,93 @@ void browseNoSql(Tui& t, const std::string& spec, std::string& saved) {
             return;
         }
         s.scheme = which == 0 ? "redis" : "mongo";
-        const std::string title = which == 0 ? "Redis" : "MongoDB";
-        const auto host = inputBox(t, title, "Server host", "localhost");
-        if (!host || host->empty()) {
-            return;
-        }
-        s.host = *host;
-        const auto port = inputBox(t, title, "Port", defaultPort(s.scheme));
-        if (!port) {
-            return;
-        }
-        s.port = *port;
-        const auto db = inputBox(t, title, which == 0 ? "Database number (empty for 0)" : "Database to open first (empty to list them)");
-        if (!db) {
-            return;
-        }
-        s.database = *db;
-        const auto user = inputBox(t, title, "User name (empty for none)");
-        if (!user) {
-            return;
-        }
-        s.user = *user;
-        if (which == 1 && !s.user.empty()) {
-            const auto authDb = inputBox(t, title, "Authentication database", "admin");
-            if (!authDb) {
-                return;
-            }
-            s.authDb = *authDb;
-        }
     } else if (!parseNoSqlSpec(spec, s)) {
         messageBox(t, "Cannot connect", "Unknown connection entry.", true);
         return;
     }
-    const std::string title = s.scheme == "redis" ? "Redis" : "MongoDB";
-    NativeTarget target;
-    target.host = s.host;
-    target.port = s.port;
-    target.database = s.database;
-    target.user = s.user;
-    if (!s.user.empty() || spec.empty() || s.scheme == "redis") {
-        const auto password = inputBox(t, title, s.user.empty() ? "Password (empty for none)" : "Password for " + s.user, {}, true);
-        if (!password) {
-            return;
-        }
-        target.password = *password;
+    const bool redis = s.scheme == "redis";
+    const std::string title = redis ? "Redis" : "MongoDB";
+
+    std::vector<ConnField> fields = {
+        {"Server host", s.host.empty() ? "localhost" : s.host, false, "Name or address of the server"},
+        {"Port", s.port.empty() ? defaultPort(s.scheme) : s.port, false, "Empty for the default"},
+        {redis ? "Database number" : "Database", s.database, false,
+         redis ? "Empty for 0" : "The database to open first; empty to choose from a list"},
+        {"User name", s.user, false, redis ? "Empty for none (Redis 6 and later can use users)" : "Empty for a server without login"},
+        {"Password", "", true, "Empty for none. Never saved"},
+    };
+    if (!redis) {
+        fields.push_back({"Auth database", s.authDb.empty() ? "admin" : s.authDb, false, "Where the user is defined; usually admin"});
     }
-    if (s.scheme == "redis") {
-        RedisClient client;
-        std::string err;
-        if (!client.connect(target, err)) {
-            messageBox(t, "Cannot connect", err, true);
-            return;
+    auto target = [&](const std::vector<ConnField>& f) {
+        NativeTarget n;
+        n.host = f[0].value;
+        n.port = f[1].value;
+        n.database = f[2].value;
+        n.user = f[3].value;
+        n.password = f[4].value;
+        return n;
+    };
+    auto specOf = [&](const std::vector<ConnField>& f) {
+        NoSqlSpec out;
+        out.scheme = s.scheme;
+        out.host = f[0].value;
+        out.port = f[1].value;
+        out.database = f[2].value;
+        out.user = f[3].value;
+        if (!redis) {
+            out.authDb = f[5].value;
         }
-        saved = formatNoSqlSpec(s);
-        recent::addConnection(saved);
-        RedisBrowser browser(t, client, target);
-        browser.run();
-        return;
-    }
+        return out;
+    };
+    const ConnTest test = [&](const std::vector<ConnField>& f, std::string& message) {
+        if (redis) {
+            RedisClient client;
+            if (!client.connect(target(f), message)) {
+                return false;
+            }
+            message = "Connected to " + client.label();
+            return true;
+        }
 #ifdef SQLMAN_MONGO
-    saved = formatNoSqlSpec(s);
-    if (!runMongoBrowser(t, s, target)) {
-        saved.clear();
-    }
+        return testMongo(target(f), f[5].value, message);
 #else
-    messageBox(t, "MongoDB", "MongoDB support is not built into this program.", true);
+        message = "MongoDB support is not built into this program.";
+        return false;
 #endif
+    };
+
+    // A saved MongoDB entry without a user needs nothing more: connect at once.
+    bool direct = !spec.empty() && !redis && s.user.empty();
+    while (direct || connectionForm(t, title, fields, test, spec.empty() ? 0 : 4)) {
+        direct = false;
+        const NativeTarget chosen = target(fields);
+        NoSqlSpec toSave = specOf(fields);
+        if (chosen.host.empty()) {
+            messageBox(t, "Cannot connect", "Enter the server host.", true);
+            continue;
+        }
+        if (redis) {
+            RedisClient client;
+            std::string err;
+            if (!client.connect(chosen, err)) {
+                messageBox(t, "Cannot connect", err, true);
+                continue;
+            }
+            saved = formatNoSqlSpec(toSave);
+            recent::addConnection(saved);
+            RedisBrowser browser(t, client, chosen);
+            browser.run();
+            return;
+        }
+#ifdef SQLMAN_MONGO
+        if (runMongoBrowser(t, toSave, const_cast<NativeTarget&>(chosen))) {
+            saved = formatNoSqlSpec(toSave);
+            return;
+        }
+#else
+        messageBox(t, "MongoDB", "MongoDB support is not built into this program.", true);
+        return;
+#endif
+    }
 }

@@ -15,6 +15,7 @@ It builds two programs from the same screens:
 - **File browser** with sizes, dates, type-to-search, hidden-file and databases-only filters, drive switching on Windows, and a preview of the tables inside a database
 - **Workspace** with a table/view list, structure panel and live data preview
 - **Data grid** with sorting, filtering, paging and CSV export
+- **One-screen dialogs**: a connection form shows host, port, database, user and password together with a **Test** button (`Ctrl+T`), and creating a table is a single screen with the name and a row per column (type, PK, NOT NULL, UNIQUE, default)
 - **Row editor dialog** for editing, inserting and copying rows, with explicit NULL, column defaults and a multi-line editor
 - **Visual query builder**: table boxes, joins guessed from foreign keys, column checkboxes, filters with AND/OR, sorting, grouping and aggregates, output names (`AS`), calculated columns, undo/redo, and saved queries, with live SQL and result preview
 - **Colour themes**: eight schemes (Midnight, Daylight, Nord, Dracula, Solarized, Amber, Green screen, High contrast) with a live preview; press `t`. The choice is remembered
@@ -37,7 +38,7 @@ cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -S . -B build-windows -DSQLITE_AMALGAM
 cmake --build build-windows
 ```
 
-The results are `build-windows\sqliteman.exe` and `build-windows\dbman.exe`. Visual Studio's compiler also works. Add `-DBUILD_DBMAN=OFF` to build only `sqliteman`.
+The results are `build-windows\sqliteman.exe` and `build-windows\dbman.exe`. The sources also carry MSVC settings, but only MinGW has been built here. Add `-DBUILD_DBMAN=OFF` to build only `sqliteman`.
 
 ### Linux
 
@@ -70,7 +71,7 @@ Passwords in a URL are ignored on purpose; `dbman` asks for them in a masked box
 
 ## Connecting to other databases (dbman)
 
-Choose **Connect to a database server…** (SQL databases) or **Connect to Redis or MongoDB…**.
+Choose **Connect to a database server…** (SQL databases) or **Connect to Redis or MongoDB…**. Each type opens one form with every parameter on the screen. `Tab` moves between fields, `Ctrl+T` (or the **Test** button) tries the connection and shows the result or the error in the form, and **Connect** opens it. A saved connection opens the same form with everything filled in except the password.
 
 ### PostgreSQL, MySQL and MariaDB (built in)
 
@@ -104,13 +105,14 @@ Collections on the left, documents on the right with the selected one in full be
 
 Documents use MongoDB Extended JSON, so every type survives editing: `{"$oid": …}`, `{"$date": "2024-01-31T10:00:00Z"}`, `{"$numberLong": "5"}`, `{"$binary": {…}}`, and so on. Plain whole numbers are 32-bit (or 64-bit when large); write `{"$numberLong": "5"}` for a 64-bit one. Decimal128 values are kept as `{"$numberDecimal128Raw": "<32 hex digits>"}`.
 
-Limits: MongoDB 3.6 or newer; login with SCRAM-SHA-256 (the default for users created on 4.0+; SCRAM-SHA-1, X.509 and LDAP users cannot log in); **no TLS**, so it cannot reach servers that require TLS such as Atlas; first batch of 100 documents per page.
+Limits: MongoDB 3.6 or newer; login with SCRAM-SHA-256 (the default for users created on 4.0+; SCRAM-SHA-1, X.509 and LDAP users cannot log in); **no TLS**, so it cannot reach servers that require TLS such as Atlas. Documents are shown 100 to a page.
 
 ### What has been tested
 
 - **Access (ODBC):** end to end.
 - **MySQL 8.4 (built-in driver):** the SQL checks and the screens, against a local server.
 - **Redis 5:** the screens, against a local server.
+- **One-screen forms:** the new-table dialog, and the connection form with PostgreSQL (no server) and MongoDB (test server). The MySQL, Redis and ODBC versions of the form have not been run since it replaced the old prompts.
 - **MongoDB:** the codec, hashing and login maths against published test vectors, and the screens against a test server written independently of this code. **Not yet tried against a real MongoDB.**
 - **PostgreSQL:** the library loads and reports connection errors, but **no PostgreSQL server was available**, so the query path is untested.
 - **Linux:** not built or run yet.
@@ -127,6 +129,8 @@ Use a terminal with 256 colours and a font with box-drawing characters (Windows 
 | File browser | `Enter` open · `←` parent · type to search · `F2` only databases · `F3` hidden · `F4` go to path · `F5` new database |
 | Workspace | `Enter` data · `v` query builder · `:` SQL · `n` new table · `s` structure · `F2` rename · `Del` drop · `o` open |
 | Data grid | `Enter` edit row · `c` edit cell · `i` insert · `y` copy row · `Del` delete · `/` filter · `s` sort · `x` CSV |
+| Connection form | `Tab` next field · `Ctrl+T` test · `Enter` on Connect · `Esc` cancel |
+| New table | `Tab` next cell · `Space` toggle PK / NN / UQ · `Enter` on Type picks a type · `Ins` or `Ctrl+N` add column · `Ctrl+D` remove column · `Ctrl+S` create |
 | Row dialog | `Ctrl+S` save · `Ctrl+N` NULL · `Ctrl+D` default (insert) · `Ctrl+R` revert (edit) · `Ctrl+E` big editor |
 | Query builder | `a` add table · `Space` show column · `*` all columns · `f` filter · `s` sort · `g` aggregate · `n` output name · `m` calculated column · `j` join · `z` / `y` undo / redo · `w` save · `o` open saved · `Tab` pane · `F5` run · `e` to console · `F1` help |
 | Themes | `t` on the start screen or workspace · `↑↓` preview · `Enter` keep · `Esc` cancel |
@@ -155,6 +159,7 @@ src/filebrowser.cpp   file browser
 src/recent.cpp        recent files list
 src/query.cpp         query model and SQL generation
 src/querybuilder.cpp  visual query builder
+src/tabledialog.cpp   one-screen table / column definition dialog
 src/theme.cpp         colour themes
 src/db.cpp            database interface and SQLite access
 src/odbc.cpp          ODBC access (dbman)

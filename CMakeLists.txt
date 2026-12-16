@@ -21,6 +21,7 @@ set(COMMON_SOURCES
     src/recent.cpp
     src/app.cpp
     src/theme.cpp
+    src/tabledialog.cpp
 )
 
 # SQLite is linked statically: either the system's libsqlite3.a, or compiled

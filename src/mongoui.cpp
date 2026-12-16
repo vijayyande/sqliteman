@@ -614,6 +614,15 @@ private:
 
 }  // namespace
 
+bool testMongo(const NativeTarget& target, const std::string& authDb, std::string& message) {
+    mongo::Client client;
+    if (!client.connect(target, authDb, message)) {
+        return false;
+    }
+    message = "Connected to " + client.label();
+    return true;
+}
+
 bool runMongoBrowser(Tui& t, NoSqlSpec& spec, NativeTarget& target) {
     mongo::Client client;
     std::string err;
