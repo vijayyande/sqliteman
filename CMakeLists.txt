@@ -92,6 +92,6 @@ if(BUILD_DBMAN)
         endif()
         target_link_libraries(dbman PRIVATE ${ODBC_LIBRARIES})
         # unixODBC loads drivers at run time, so it cannot be linked statically.
-        configure_app(dbman ${WIN32})
+        configure_app(dbman "${WIN32}")
     endif()
 endif()

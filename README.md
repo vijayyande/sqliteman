@@ -26,9 +26,17 @@ It builds two programs from the same screens:
 
 SQLite is linked statically. Either compile it from the [amalgamation](https://sqlite.org/download.html) by passing the folder that holds `sqlite3.c` and `sqlite3.h` (needed on Windows), or use the system's `libsqlite3.a` (Linux).
 
+Each platform has a script that builds and self-tests both programs. It first looks for the tools it needs; if any are missing it lists them with the command that installs them and asks before running it. Both scripts can be run any number of times.
+
 ### Windows (MinGW-w64)
 
-With `gcc`, `g++` and `ninja` on `PATH`:
+```powershell
+powershell -ExecutionPolicy Bypass -File build-windows.ps1 -SqliteDir C:\path\to\sqlite
+```
+
+It needs CMake, Ninja, a MinGW-w64 `g++` and the SQLite amalgamation. The results are `build-windows\sqliteman.exe` and `build-windows\dbman.exe`.
+
+By hand, with the tools on `PATH`:
 
 ```powershell
 cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -S . -B build-windows -DSQLITE_AMALGAMATION_DIR=C:/path/to/sqlite
@@ -38,17 +46,15 @@ cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -S . -B build-windows -DSQLITE_AMALGAM
 cmake --build build-windows
 ```
 
-The results are `build-windows\sqliteman.exe` and `build-windows\dbman.exe`. The sources also carry MSVC settings, but only MinGW has been built here. Add `-DBUILD_DBMAN=OFF` to build only `sqliteman`.
+The sources also carry MSVC settings, but only MinGW has been built here. Add `-DBUILD_DBMAN=OFF` to build only `sqliteman`.
 
 ### Linux
 
 ```bash
-sudo apt install build-essential cmake libsqlite3-dev unixodbc-dev
-cmake -S . -B build-linux -DCMAKE_BUILD_TYPE=Release
-cmake --build build-linux
+bash build-linux.sh
 ```
 
-`dbman` is only built when `unixodbc-dev` is installed. Or run `bash build-linux.sh`, which builds, self-tests and writes `build-linux/build.log`.
+It knows `apt`, `dnf`, `pacman`, `zypper` and `apk`. On Ubuntu it needs `g++`, `make`, `cmake` and `libsqlite3-dev`, plus `unixodbc-dev` for `dbman`. The results are `build-linux/sqliteman` and `build-linux/dbman`, with the log in `build-linux/build.log`.
 
 The `build/` folder in the repository holds an older Linux build of the previous version.
 
