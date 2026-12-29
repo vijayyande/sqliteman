@@ -9,6 +9,14 @@ It builds two programs from the same screens:
 | `sqliteman` | SQLite files | nothing when the static C library is installed at build time (one static file) |
 | `dbman` | SQLite files, **PostgreSQL**, **MySQL / MariaDB** and databases compatible with them (built in), anything with an ODBC driver (SQL Server, Oracle, Db2, Firebird, Snowflake, ClickHouse, DuckDB, Access, …), and the NoSQL stores **Redis** and **MongoDB** | the client library of PostgreSQL or MySQL if you use them (`libpq`, `libmariadb`), or the ODBC driver of your database |
 
+<img width="1856" height="919" alt="image" src="https://github.com/user-attachments/assets/1c8c70ec-9c9d-4230-a741-33e893c132eb" />
+
+
+<img width="1857" height="918" alt="image" src="https://github.com/user-attachments/assets/58626be3-f29b-4640-9096-778d5dcfa9c8" />
+
+<img width="1857" height="917" alt="image" src="https://github.com/user-attachments/assets/51921ebf-5f7f-4836-9c9f-80eceef27d14" />
+
+
 ## Features
 
 - **Recent files** on the start screen: the last 10 databases (and, in `dbman`, server connections), remembered between runs
