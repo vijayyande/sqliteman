@@ -1,4 +1,4 @@
-# sqliteman
+# sqliteman  and dbman
 
 A full-screen database manager for the terminal, for Windows 10+ and Linux. Browse for database files, edit rows in dialogs, and build queries visually.
 
@@ -9,10 +9,11 @@ It builds two programs from the same screens:
 | `sqliteman` | SQLite files | nothing when the static C library is installed at build time (one static file) |
 | `dbman` | SQLite files, **PostgreSQL**, **MySQL / MariaDB** and databases compatible with them (built in), anything with an ODBC driver (SQL Server, Oracle, Db2, Firebird, Snowflake, ClickHouse, DuckDB, Access, …), and the NoSQL stores **Redis** and **MongoDB** | the client library of PostgreSQL or MySQL if you use them (`libpq`, `libmariadb`), or the ODBC driver of your database |
 
-<img width="1856" height="919" alt="image" src="https://github.com/user-attachments/assets/1c8c70ec-9c9d-4230-a741-33e893c132eb" />
+<img width="1856" height="919" alt="image" src="https://github.com/user-attachments/assets/94726aea-ccbb-4799-8186-aefa3afc930f" />
 
+<img width="1857" height="918" alt="image" src="https://github.com/user-attachments/assets/73ae28cb-37df-4f88-8cae-e51ec0a9ce6d" />
 
-<img width="1857" height="918" alt="image" src="https://github.com/user-attachments/assets/58626be3-f29b-4640-9096-778d5dcfa9c8" />
+<img width="1857" height="917" alt="image" src="https://github.com/user-attachments/assets/8d370799-59e0-4e78-8dc1-f7503fa5fafa" />
 
 <img width="1857" height="917" alt="image" src="https://github.com/user-attachments/assets/51921ebf-5f7f-4836-9c9f-80eceef27d14" />
 
