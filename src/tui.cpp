@@ -1,77 +1,198 @@
 #include "tui.h"
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
 #include <sys/ioctl.h>
 #include <sys/select.h>
+#include <termios.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
+#include <cerrno>
+#include <csignal>
 #include <cstdio>
-
-const char* Tui::Reset = "\x1b[0m";
-const char* Tui::Bold = "\x1b[1m";
-const char* Tui::Dim = "\x1b[2m";
-const char* Tui::Reverse = "\x1b[7m";
-const char* Tui::FgCyan = "\x1b[36m";
-const char* Tui::FgYellow = "\x1b[33m";
-const char* Tui::FgGreen = "\x1b[32m";
-const char* Tui::FgRed = "\x1b[31m";
-const char* Tui::FgWhite = "\x1b[97m";
-const char* Tui::FgBlack = "\x1b[30m";
-const char* Tui::BgBlue = "\x1b[44m";
-const char* Tui::BgCyan = "\x1b[46m";
-const char* Tui::BgGray = "\x1b[100m";
+#include <cstdlib>
 
 namespace {
 
-bool readByte(unsigned char& out) {
-    return ::read(STDIN_FILENO, &out, 1) == 1;
+volatile std::sig_atomic_t gResized = 0;
+const char kRestoreSequence[] = "\x1b[0m\x1b[?25h\x1b[?1049l";
+
+#ifdef _WIN32
+
+// Virtual-terminal mode makes the console speak the same escape sequences as a
+// Unix terminal, so only the setup and the byte source differ.
+HANDLE gIn = INVALID_HANDLE_VALUE;
+HANDLE gOut = INVALID_HANDLE_VALUE;
+DWORD gInMode = 0;
+DWORD gOutMode = 0;
+UINT gInCodePage = 0;
+UINT gOutCodePage = 0;
+std::string gPending;  // UTF-8 bytes not yet handed to the key parser
+wchar_t gHighSurrogate = 0;
+
+void writeAll(const char* data, size_t size) {
+    while (size > 0) {
+        DWORD n = 0;
+        if (!WriteFile(gOut, data, static_cast<DWORD>(size), &n, nullptr) || n == 0) {
+            return;
+        }
+        data += n;
+        size -= n;
+    }
 }
 
-bool waitByte(int timeoutMs, unsigned char& out) {
-    fd_set fds;
-    FD_ZERO(&fds);
-    FD_SET(STDIN_FILENO, &fds);
-    timeval tv{};
-    tv.tv_sec = timeoutMs / 1000;
-    tv.tv_usec = (timeoutMs % 1000) * 1000;
-    const int rc = select(STDIN_FILENO + 1, &fds, nullptr, nullptr, &tv);
-    if (rc <= 0) {
+bool terminalSize(int& rows, int& cols) {
+    CONSOLE_SCREEN_BUFFER_INFO info{};
+    if (!GetConsoleScreenBufferInfo(gOut, &info)) {
         return false;
     }
-    return readByte(out);
+    rows = info.srWindow.Bottom - info.srWindow.Top + 1;
+    cols = info.srWindow.Right - info.srWindow.Left + 1;
+    return rows > 0 && cols > 0;
 }
 
-}  // namespace
-
-Tui::Tui() {
-    enableRaw();
-    refreshSize();
-    writeRaw("\x1b[?1049h\x1b[?25l");
-    clear();
-    flush();
+void restoreTerminal() {
+    writeAll(kRestoreSequence, sizeof(kRestoreSequence) - 1);
+    SetConsoleMode(gIn, gInMode);
+    SetConsoleMode(gOut, gOutMode);
+    SetConsoleCP(gInCodePage);
+    SetConsoleOutputCP(gOutCodePage);
 }
 
-Tui::~Tui() {
-    writeRaw("\x1b[?25h\x1b[?1049l\x1b[0m");
-    disableRaw();
+bool setupTerminal() {
+    gIn = GetStdHandle(STD_INPUT_HANDLE);
+    gOut = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (!GetConsoleMode(gIn, &gInMode) || !GetConsoleMode(gOut, &gOutMode)) {
+        return false;
+    }
+    gInCodePage = GetConsoleCP();
+    gOutCodePage = GetConsoleOutputCP();
+    // Processed input stays off so Ctrl+C arrives as a key.
+    if (!SetConsoleMode(gOut, ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING |
+                                  DISABLE_NEWLINE_AUTO_RETURN) ||
+        !SetConsoleMode(gIn, ENABLE_WINDOW_INPUT | ENABLE_VIRTUAL_TERMINAL_INPUT | ENABLE_EXTENDED_FLAGS)) {
+        SetConsoleMode(gOut, gOutMode);
+        return false;
+    }
+    SetConsoleCP(CP_UTF8);
+    SetConsoleOutputCP(CP_UTF8);
+    return true;
 }
 
-void Tui::writeRaw(const std::string& s) {
-    if (!s.empty()) {
-        ::write(STDOUT_FILENO, s.data(), s.size());
+void queueChar(wchar_t c) {
+    if (c >= 0xD800 && c <= 0xDBFF) {
+        gHighSurrogate = c;
+        return;
+    }
+    wchar_t pair[2] = {c, 0};
+    int n = 1;
+    if (c >= 0xDC00 && c <= 0xDFFF) {
+        if (!gHighSurrogate) {
+            return;
+        }
+        pair[0] = gHighSurrogate;
+        pair[1] = c;
+        n = 2;
+    }
+    gHighSurrogate = 0;
+    char out[8];
+    const int len = WideCharToMultiByte(CP_UTF8, 0, pair, n, out, sizeof(out), nullptr, nullptr);
+    gPending.append(out, static_cast<size_t>(len > 0 ? len : 0));
+}
+
+// False on timeout, or (when waiting forever) after a window resize.
+bool nextByte(unsigned char& out, int timeoutMs) {
+    while (gPending.empty()) {
+        const DWORD rc = WaitForSingleObject(gIn, timeoutMs < 0 ? INFINITE : static_cast<DWORD>(timeoutMs));
+        if (rc == WAIT_TIMEOUT) {
+            return false;
+        }
+        INPUT_RECORD rec{};
+        DWORD n = 0;
+        if (rc != WAIT_OBJECT_0 || !ReadConsoleInputW(gIn, &rec, 1, &n) || n == 0) {
+            restoreTerminal();
+            std::exit(1);
+        }
+        if (rec.EventType == WINDOW_BUFFER_SIZE_EVENT) {
+            gResized = 1;
+            if (timeoutMs < 0) {
+                return false;
+            }
+        } else if (rec.EventType == KEY_EVENT && rec.Event.KeyEvent.bKeyDown &&
+                   rec.Event.KeyEvent.uChar.UnicodeChar != 0) {
+            for (int i = 0; i < rec.Event.KeyEvent.wRepeatCount; ++i) {
+                queueChar(rec.Event.KeyEvent.uChar.UnicodeChar);
+            }
+        }
+    }
+    out = static_cast<unsigned char>(gPending.front());
+    gPending.erase(0, 1);
+    return true;
+}
+
+#else
+
+termios gSavedTermios{};
+
+void writeAll(const char* data, size_t size) {
+    while (size > 0) {
+        const ssize_t n = ::write(STDOUT_FILENO, data, size);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n <= 0) {
+            return;
+        }
+        data += n;
+        size -= static_cast<size_t>(n);
     }
 }
 
-void Tui::enableRaw() {
-    if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) {
-        std::fputs("sqliteman needs an interactive terminal.\n", stderr);
-        std::_Exit(1);
+bool terminalSize(int& rows, int& cols) {
+    winsize ws{};
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) != 0 || ws.ws_row == 0 || ws.ws_col == 0) {
+        return false;
     }
-    if (tcgetattr(STDIN_FILENO, &original_) == -1) {
-        std::perror("tcgetattr");
-        std::_Exit(1);
+    rows = ws.ws_row;
+    cols = ws.ws_col;
+    return true;
+}
+
+// Only async-signal-safe calls: this also runs from a signal handler.
+void restoreTerminal() {
+    writeAll(kRestoreSequence, sizeof(kRestoreSequence) - 1);
+    tcsetattr(STDIN_FILENO, TCSAFLUSH, &gSavedTermios);
+}
+
+void onWinch(int) {
+    gResized = 1;
+}
+
+void onFatalSignal(int sig) {
+    restoreTerminal();
+    _exit(128 + sig);
+}
+
+bool setupTerminal() {
+    if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO) || tcgetattr(STDIN_FILENO, &gSavedTermios) == -1) {
+        return false;
     }
-    termios raw = original_;
+    struct sigaction sa {};
+    sigemptyset(&sa.sa_mask);
+    sa.sa_handler = onWinch;  // no SA_RESTART, so select() wakes up
+    sigaction(SIGWINCH, &sa, nullptr);
+    sa.sa_handler = onFatalSignal;
+    sigaction(SIGTERM, &sa, nullptr);
+    sigaction(SIGHUP, &sa, nullptr);
+
+    termios raw = gSavedTermios;
     raw.c_lflag &= static_cast<tcflag_t>(~(ECHO | ICANON | ISIG | IEXTEN));
     raw.c_iflag &= static_cast<tcflag_t>(~(IXON | ICRNL | BRKINT | INPCK | ISTRIP));
     raw.c_oflag &= static_cast<tcflag_t>(~OPOST);
@@ -79,664 +200,578 @@ void Tui::enableRaw() {
     raw.c_cc[VMIN] = 1;
     raw.c_cc[VTIME] = 0;
     tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw);
-    raw_ = true;
+    return true;
 }
 
-void Tui::disableRaw() {
-    if (raw_) {
-        tcsetattr(STDIN_FILENO, TCSAFLUSH, &original_);
-        raw_ = false;
+// False on timeout, or (when waiting forever) after a window resize.
+bool nextByte(unsigned char& out, int timeoutMs) {
+    while (true) {
+        fd_set fds;
+        FD_ZERO(&fds);
+        FD_SET(STDIN_FILENO, &fds);
+        timeval tv{};
+        tv.tv_sec = timeoutMs / 1000;
+        tv.tv_usec = (timeoutMs % 1000) * 1000;
+        const int rc = select(STDIN_FILENO + 1, &fds, nullptr, nullptr, timeoutMs < 0 ? nullptr : &tv);
+        if (rc < 0 && errno == EINTR) {
+            if (timeoutMs < 0 && gResized) {
+                return false;
+            }
+            continue;
+        }
+        if (rc <= 0) {
+            return false;
+        }
+        const ssize_t n = ::read(STDIN_FILENO, &out, 1);
+        if (n == 1) {
+            return true;
+        }
+        if (n < 0 && (errno == EINTR || errno == EAGAIN)) {
+            continue;
+        }
+        // The terminal is gone; looping on EOF would spin forever.
+        restoreTerminal();
+        std::exit(1);
     }
 }
 
-void Tui::refreshSize() {
-    winsize ws{};
-    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_row > 0 && ws.ws_col > 0) {
-        rows_ = ws.ws_row;
-        cols_ = ws.ws_col;
+#endif
+
+// Decodes one UTF-8 sequence starting at s[i] and advances i. Invalid bytes
+// come back as U+FFFD.
+char32_t decode(const std::string& s, size_t& i) {
+    const unsigned char c = static_cast<unsigned char>(s[i]);
+    int extra = 0;
+    char32_t cp = 0;
+    if (c < 0x80) {
+        ++i;
+        return c;
+    }
+    if ((c & 0xE0) == 0xC0) {
+        extra = 1;
+        cp = c & 0x1F;
+    } else if ((c & 0xF0) == 0xE0) {
+        extra = 2;
+        cp = c & 0x0F;
+    } else if ((c & 0xF8) == 0xF0) {
+        extra = 3;
+        cp = c & 0x07;
     } else {
-        rows_ = 24;
-        cols_ = 80;
+        ++i;
+        return 0xFFFD;
     }
+    if (i + static_cast<size_t>(extra) >= s.size()) {
+        ++i;
+        return 0xFFFD;
+    }
+    for (int k = 1; k <= extra; ++k) {
+        const unsigned char n = static_cast<unsigned char>(s[i + static_cast<size_t>(k)]);
+        if ((n & 0xC0) != 0x80) {
+            ++i;
+            return 0xFFFD;
+        }
+        cp = (cp << 6) | (n & 0x3F);
+    }
+    i += static_cast<size_t>(extra) + 1;
+    return cp;
 }
 
-void Tui::clear() {
-    buf_ = "\x1b[2J\x1b[H";
+std::string encode(char32_t cp) {
+    std::string out;
+    if (cp < 0x80) {
+        out += static_cast<char>(cp);
+    } else if (cp < 0x800) {
+        out += static_cast<char>(0xC0 | (cp >> 6));
+        out += static_cast<char>(0x80 | (cp & 0x3F));
+    } else if (cp < 0x10000) {
+        out += static_cast<char>(0xE0 | (cp >> 12));
+        out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+        out += static_cast<char>(0x80 | (cp & 0x3F));
+    } else {
+        out += static_cast<char>(0xF0 | (cp >> 18));
+        out += static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
+        out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+        out += static_cast<char>(0x80 | (cp & 0x3F));
+    }
+    return out;
+}
+
+char32_t printable(char32_t cp) {
+    if (cp == '\n') {
+        return 0x21B5;  // ↵
+    }
+    if (cp == '\t') {
+        return ' ';
+    }
+    if (cp < 0x20 || (cp >= 0x7F && cp < 0xA0)) {
+        return 0x00B7;  // ·
+    }
+    return cp;
+}
+
+int charWidth(char32_t cp) {
+    if ((cp >= 0x0300 && cp <= 0x036F) || (cp >= 0x200B && cp <= 0x200F) ||
+        (cp >= 0xFE00 && cp <= 0xFE0F)) {
+        return 0;
+    }
+    if ((cp >= 0x1100 && cp <= 0x115F) || (cp >= 0x2E80 && cp <= 0xA4CF) ||
+        (cp >= 0xAC00 && cp <= 0xD7A3) || (cp >= 0xF900 && cp <= 0xFAFF) ||
+        (cp >= 0xFE30 && cp <= 0xFE4F) || (cp >= 0xFF00 && cp <= 0xFF60) ||
+        (cp >= 0xFFE0 && cp <= 0xFFE6) || (cp >= 0x1F300 && cp <= 0x1F64F) ||
+        (cp >= 0x1F900 && cp <= 0x1F9FF) || (cp >= 0x20000 && cp <= 0x3FFFD)) {
+        return 2;
+    }
+    return 1;
+}
+
+std::string sgr(const Style& s) {
+    std::string out = "\x1b[0";
+    if (s.attr & kBold) {
+        out += ";1";
+    }
+    if (s.attr & kDim) {
+        out += ";2";
+    }
+    if (s.attr & kUnderline) {
+        out += ";4";
+    }
+    if (s.fg >= 0) {
+        out += ";38;5;" + std::to_string(s.fg);
+    }
+    if (s.bg >= 0) {
+        out += ";48;5;" + std::to_string(s.bg);
+    }
+    out += "m";
+    return out;
+}
+
+}  // namespace
+
+Tui::Tui() {
+    if (!setupTerminal()) {
+        std::fputs("sqliteman needs an interactive terminal (on Windows 10 or later).\n", stderr);
+        std::exit(1);
+    }
+    writeRaw("\x1b[?1049h\x1b[?25l");
+    begin();
+}
+
+Tui::~Tui() {
+    restoreTerminal();
+}
+
+void Tui::writeRaw(const std::string& s) {
+    writeAll(s.data(), s.size());
+}
+
+bool Tui::querySize() {
+    int r = 24;
+    int c = 80;
+    terminalSize(r, c);
+    const bool changed = r != rows_ || c != cols_;
+    rows_ = r;
+    cols_ = c;
+    return changed;
+}
+
+void Tui::begin() {
+    if (querySize()) {
+        fullRedraw_ = true;
+    }
+    back_.assign(static_cast<size_t>(rows_) * static_cast<size_t>(cols_), Cell{});
+    cursorY_ = cursorX_ = -1;
+}
+
+void Tui::restore(const std::vector<Cell>& cells) {
+    if (querySize()) {
+        fullRedraw_ = true;
+    }
+    const size_t want = static_cast<size_t>(rows_) * static_cast<size_t>(cols_);
+    if (cells.size() == want) {
+        back_ = cells;
+    } else {
+        back_.assign(want, Cell{});  // the terminal was resized under a dialog
+    }
+    cursorY_ = cursorX_ = -1;
 }
 
 void Tui::flush() {
-    writeRaw(buf_);
-    buf_.clear();
-}
-
-void Tui::hideCursor() {
-    buf_ += "\x1b[?25l";
-}
-
-void Tui::showCursor() {
-    buf_ += "\x1b[?25h";
-}
-
-void Tui::move(int row, int col) {
-    buf_ += "\x1b[" + std::to_string(row + 1) + ";" + std::to_string(col + 1) + "H";
-}
-
-void Tui::put(int row, int col, const std::string& text) {
-    move(row, col);
-    buf_ += text;
-}
-
-void Tui::put(int row, int col, const std::string& text, const std::string& style) {
-    move(row, col);
-    buf_ += style;
-    buf_ += text;
-    buf_ += Reset;
-}
-
-void Tui::hline(int row, int col, int width, const std::string& ch) {
-    move(row, col);
-    for (int i = 0; i < width; ++i) {
-        buf_ += ch;
+    std::string out = "\x1b[?25l";
+    if (front_.size() != back_.size()) {
+        fullRedraw_ = true;
     }
+    if (fullRedraw_) {
+        out += "\x1b[0m\x1b[2J";
+    }
+    Style current;
+    bool haveStyle = false;
+    for (int y = 0; y < rows_; ++y) {
+        bool positioned = false;
+        for (int x = 0; x < cols_; ++x) {
+            const size_t i = static_cast<size_t>(y) * static_cast<size_t>(cols_) + static_cast<size_t>(x);
+            const Cell& cell = back_[i];
+            if (!fullRedraw_ && front_[i].ch == cell.ch && front_[i].style == cell.style) {
+                positioned = false;
+                continue;
+            }
+            if (cell.ch.empty()) {
+                positioned = false;
+                continue;
+            }
+            if (!positioned) {
+                out += "\x1b[" + std::to_string(y + 1) + ";" + std::to_string(x + 1) + "H";
+                positioned = true;
+            }
+            if (!haveStyle || current != cell.style) {
+                out += sgr(cell.style);
+                current = cell.style;
+                haveStyle = true;
+            }
+            out += cell.ch;
+            // Re-position after wide characters in case the terminal disagrees on width.
+            if (x + 1 < cols_ && back_[i + 1].ch.empty()) {
+                positioned = false;
+            }
+        }
+    }
+    out += "\x1b[0m";
+    if (cursorY_ >= 0 && cursorY_ < rows_ && cursorX_ >= 0 && cursorX_ < cols_) {
+        out += "\x1b[" + std::to_string(cursorY_ + 1) + ";" + std::to_string(cursorX_ + 1) + "H\x1b[?25h";
+    }
+    writeRaw(out);
+    front_ = back_;
+    fullRedraw_ = false;
 }
 
-void Tui::fill(int row, int col, int width, char ch) {
+int Tui::text(int y, int x, const std::string& s, const Style& style, int maxWidth) {
+    if (y < 0 || y >= rows_ || x < 0 || x >= cols_) {
+        return 0;
+    }
+    int limit = cols_ - x;
+    if (maxWidth >= 0) {
+        limit = std::min(limit, maxWidth);
+    }
+    if (limit <= 0) {
+        return 0;
+    }
+    const std::string shown = clip(s, limit);
+    const size_t base = static_cast<size_t>(y) * static_cast<size_t>(cols_) + static_cast<size_t>(x);
+    int used = 0;
+    for (size_t i = 0; i < shown.size();) {
+        const char32_t cp = printable(decode(shown, i));
+        const int w = charWidth(cp);
+        if (w == 0) {
+            continue;
+        }
+        if (used + w > limit) {
+            break;
+        }
+        Cell& cell = back_[base + static_cast<size_t>(used)];
+        cell.ch = encode(cp);
+        cell.style = style;
+        if (w == 2) {
+            Cell& next = back_[base + static_cast<size_t>(used) + 1];
+            next.ch.clear();
+            next.style = style;
+        }
+        used += w;
+    }
+    return used;
+}
+
+void Tui::field(int y, int x, int width, const std::string& s, const Style& style, bool alignRight) {
     if (width <= 0) {
         return;
     }
-    move(row, col);
-    buf_.append(static_cast<size_t>(width), ch);
+    fill({y, x, 1, width}, style);
+    int off = 0;
+    if (alignRight) {
+        off = std::max(0, width - Tui::width(s));
+    }
+    text(y, x + off, s, style, width - off);
 }
 
-void Tui::box(int row, int col, int height, int width, const std::string& title) {
-    if (height < 2 || width < 2) {
+void Tui::fill(const Rect& r, const Style& style) {
+    for (int y = std::max(0, r.y); y < std::min(rows_, r.y + r.h); ++y) {
+        for (int x = std::max(0, r.x); x < std::min(cols_, r.x + r.w); ++x) {
+            Cell& cell = back_[static_cast<size_t>(y) * static_cast<size_t>(cols_) + static_cast<size_t>(x)];
+            cell.ch = " ";
+            cell.style = style;
+        }
+    }
+}
+
+void Tui::box(const Rect& r, const std::string& title, const Style& border, const Style& inside) {
+    if (r.h < 2 || r.w < 2) {
         return;
     }
-    move(row, col);
-    buf_ += "┌";
-    for (int i = 0; i < width - 2; ++i) {
-        buf_ += "─";
+    fill(r, inside);
+    Style line = border;
+    line.bg = inside.bg;
+    const int right = r.x + r.w - 1;
+    const int bottom = r.y + r.h - 1;
+    for (int x = r.x + 1; x < right; ++x) {
+        text(r.y, x, "─", line);
+        text(bottom, x, "─", line);
     }
-    buf_ += "┐";
-    for (int r = 1; r < height - 1; ++r) {
-        move(row + r, col);
-        buf_ += "│";
-        fill(row + r, col + 1, width - 2, ' ');
-        move(row + r, col + width - 1);
-        buf_ += "│";
+    for (int y = r.y + 1; y < bottom; ++y) {
+        text(y, r.x, "│", line);
+        text(y, right, "│", line);
     }
-    move(row + height - 1, col);
-    buf_ += "└";
-    for (int i = 0; i < width - 2; ++i) {
-        buf_ += "─";
-    }
-    buf_ += "┘";
-    if (!title.empty() && width > 6) {
-        const std::string t = " " + clip(title, width - 6) + " ";
-        put(row, col + 2, t, std::string(Bold) + FgCyan);
+    text(r.y, r.x, "╭", line);
+    text(r.y, right, "╮", line);
+    text(bottom, r.x, "╰", line);
+    text(bottom, right, "╯", line);
+    if (!title.empty() && r.w > 6) {
+        Style t = line;
+        t.attr |= kBold;
+        text(r.y, r.x + 2, " " + clip(title, r.w - 6) + " ", t);
     }
 }
 
-void Tui::header(const std::string& title, const std::string& subtitle) {
-    refreshSize();
-    move(0, 0);
-    buf_ += BgBlue;
-    buf_ += FgWhite;
-    buf_ += Bold;
-    std::string line = "  " + title;
+void Tui::shadow(const Rect& r) {
+    const Style dark = theme::Shadow;
+    auto darken = [&](int y, int x) {
+        if (y >= 0 && y < rows_ && x >= 0 && x < cols_) {
+            back_[static_cast<size_t>(y) * static_cast<size_t>(cols_) + static_cast<size_t>(x)].style = dark;
+        }
+    };
+    for (int x = r.x + 2; x < r.x + r.w + 2; ++x) {
+        darken(r.y + r.h, x);
+    }
+    for (int y = r.y + 1; y < r.y + r.h; ++y) {
+        darken(y, r.x + r.w);
+        darken(y, r.x + r.w + 1);
+    }
+}
+
+void Tui::setCursor(int y, int x) {
+    cursorY_ = y;
+    cursorX_ = x;
+}
+
+void Tui::titleBar(const std::string& title, const std::string& subtitle) {
+    fill({0, 0, 1, cols_}, theme::Title);
+    int x = 1;
+    if (!tabs_.empty()) {
+        const int n = static_cast<int>(tabs_.size());
+        std::vector<std::string> labels;
+        for (int i = 0; i < n; ++i) {
+            labels.push_back(" " + std::to_string(i + 1) + " " + clip(tabs_[static_cast<size_t>(i)], 20) + " ");
+        }
+        // Leave out tabs on the left until the active one fits.
+        const int room = cols_ - 4;
+        int first = 0;
+        int used = 0;
+        for (int i = 0; i <= activeTab_; ++i) {
+            used += width(labels[static_cast<size_t>(i)]) + 1;
+        }
+        while (first < activeTab_ && used > room) {
+            used -= width(labels[static_cast<size_t>(first++)]) + 1;
+        }
+        if (first > 0) {
+            text(0, 0, "◀", theme::Title);
+        }
+        int i = first;
+        for (; i < n; ++i) {
+            const std::string& label = labels[static_cast<size_t>(i)];
+            if (i > first && x + width(label) > cols_ - 2) {
+                break;
+            }
+            x += text(0, x, label, i == activeTab_ ? theme::CellSel : theme::Title) + 1;
+        }
+        if (i < n) {
+            text(0, cols_ - 1, "▶", theme::Title);
+        } else if (cols_ - x > 12) {
+            text(0, x + 2, subtitle, theme::TitleSub, cols_ - x - 3);
+        }
+        return;
+    }
+    x += text(0, x, "◆ " + title, theme::Title);
     if (!subtitle.empty()) {
-        line += "  ·  " + subtitle;
+        text(0, x + 2, subtitle, theme::TitleSub);
     }
-    line = clip(line, cols_);
-    buf_ += line;
-    if (displayWidth(line) < cols_) {
-        buf_.append(static_cast<size_t>(cols_ - displayWidth(line)), ' ');
-    }
-    buf_ += Reset;
 }
 
-void Tui::status(const std::string& left, const std::string& right) {
-    const int r = rows_ - 1;
-    move(r, 0);
-    buf_ += BgGray;
-    buf_ += FgWhite;
-    std::string l = clip(left, cols_ - 1);
-    std::string rr = right;
-    int used = displayWidth(l);
-    int rightW = displayWidth(rr);
-    if (used + rightW + 2 > cols_) {
-        rr = clip(rr, std::max(0, cols_ - used - 2));
-        rightW = displayWidth(rr);
-    }
-    buf_ += l;
-    const int pad = std::max(0, cols_ - used - rightW);
-    buf_.append(static_cast<size_t>(pad), ' ');
-    buf_ += rr;
-    buf_ += Reset;
+void Tui::setTabs(std::vector<std::string> names, int active) {
+    tabs_ = std::move(names);
+    activeTab_ = std::clamp(active, 0, std::max(0, static_cast<int>(tabs_.size()) - 1));
 }
 
-int Tui::displayWidth(const std::string& s) {
+void Tui::statusBar(const std::string& hints, const std::string& right) {
+    const int y = rows_ - 1;
+    fill({y, 0, 1, cols_}, theme::Status);
+    const int rightW = right.empty() ? 0 : std::min(cols_ / 2, width(right) + 2);
+    const int end = cols_ - rightW;
+    int x = 0;
+    size_t start = 0;
+    while (start < hints.size() && x < end) {
+        size_t bar = hints.find('|', start);
+        if (bar == std::string::npos) {
+            bar = hints.size();
+        }
+        const std::string part = hints.substr(start, bar - start);
+        start = bar + 1;
+        const size_t colon = part.find(':', 1);
+        const std::string key = colon == std::string::npos ? std::string() : part.substr(0, colon);
+        const std::string action = colon == std::string::npos ? part : part.substr(colon + 1);
+        const std::string keyText = key.empty() ? std::string() : " " + key + " ";
+        const std::string actionText = " " + action + " ";
+        if (x + width(keyText) + width(actionText) > end) {
+            break;
+        }
+        if (!keyText.empty()) {
+            x += text(y, x, keyText, theme::StatusKey);
+        }
+        x += text(y, x, actionText, theme::Status);
+    }
+    if (rightW > 0) {
+        text(y, cols_ - rightW + 1, right, theme::Status, rightW - 1);
+    }
+}
+
+KeyEvent Tui::readKey() {
+    KeyEvent ev;
+    unsigned char c = 0;
+    while (true) {
+        if (gResized) {
+            gResized = 0;
+            ev.key = Key::Resize;
+            return ev;
+        }
+        if (nextByte(c, -1)) {
+            break;
+        }
+    }
+
+    if (c == 9) {
+        ev.key = Key::Tab;
+    } else if (c == 10 || c == 13) {
+        ev.key = Key::Enter;
+    } else if (c == 127 || c == 8) {
+        ev.key = Key::Backspace;
+    } else if (c >= 1 && c <= 26) {
+        ev.key = Key::Ctrl;
+        ev.ctrl = static_cast<char>('a' + c - 1);
+    } else if (c == 27) {
+        unsigned char n = 0;
+        ev.key = Key::Esc;
+        if (!nextByte(n, 40)) {
+            return ev;
+        }
+        if (n >= '1' && n <= '9') {
+            ev.key = Key::TabNumber;
+            ev.text = std::string(1, static_cast<char>(n));
+            return ev;
+        }
+        if (n != '[' && n != 'O') {
+            return ev;
+        }
+        std::string params;
+        unsigned char m = 0;
+        while (nextByte(m, 40)) {
+            if (n == '[' && m == '[' && params.empty()) {
+                // The Linux text console sends ESC [ [ A to E for F1 to F5.
+                static const Key keys[] = {Key::F1, Key::F2, Key::F3, Key::F4, Key::F5};
+                ev.key = nextByte(m, 40) && m >= 'A' && m <= 'E' ? keys[m - 'A'] : Key::None;
+                return ev;
+            }
+            if (m >= 0x40 && m <= 0x7E) {
+                break;
+            }
+            params += static_cast<char>(m);
+            m = 0;
+        }
+        const int num = std::atoi(params.c_str());
+        // "number;modifier": 3 is Alt and 5 is Ctrl.
+        const size_t semicolon = params.find(';');
+        const int modifier = semicolon == std::string::npos ? 0 : std::atoi(params.c_str() + semicolon + 1);
+        if ((m == '~' && num == 5 && modifier == 5) || (m == 'D' && modifier == 3)) {
+            ev.key = Key::PrevTab;
+            return ev;
+        }
+        if ((m == '~' && num == 6 && modifier == 5) || (m == 'C' && modifier == 3)) {
+            ev.key = Key::NextTab;
+            return ev;
+        }
+        switch (m) {
+        case 'A': ev.key = Key::Up; break;
+        case 'B': ev.key = Key::Down; break;
+        case 'C': ev.key = Key::Right; break;
+        case 'D': ev.key = Key::Left; break;
+        case 'H': ev.key = Key::Home; break;
+        case 'F': ev.key = Key::End; break;
+        case 'Z': ev.key = Key::BackTab; break;
+        case 'P': ev.key = Key::F1; break;
+        case 'Q': ev.key = Key::F2; break;
+        case 'R': ev.key = Key::F3; break;
+        case 'S': ev.key = Key::F4; break;
+        case '~':
+            switch (num) {
+            case 1:
+            case 7: ev.key = Key::Home; break;
+            case 4:
+            case 8: ev.key = Key::End; break;
+            case 2: ev.key = Key::Insert; break;
+            case 3: ev.key = Key::Delete; break;
+            case 5: ev.key = Key::PageUp; break;
+            case 6: ev.key = Key::PageDown; break;
+            case 11: ev.key = Key::F1; break;
+            case 12: ev.key = Key::F2; break;
+            case 13: ev.key = Key::F3; break;
+            case 14: ev.key = Key::F4; break;
+            case 15: ev.key = Key::F5; break;
+            case 17: ev.key = Key::PrevTab; break;
+            case 18: ev.key = Key::NextTab; break;
+            default: ev.key = Key::None; break;
+            }
+            break;
+        default: ev.key = Key::None; break;
+        }
+    } else if (c >= 32) {
+        ev.key = Key::Char;
+        ev.text = std::string(1, static_cast<char>(c));
+        int extra = 0;
+        if ((c & 0xE0) == 0xC0) {
+            extra = 1;
+        } else if ((c & 0xF0) == 0xE0) {
+            extra = 2;
+        } else if ((c & 0xF8) == 0xF0) {
+            extra = 3;
+        }
+        for (int i = 0; i < extra; ++i) {
+            unsigned char n = 0;
+            if (!nextByte(n, 40)) {
+                break;
+            }
+            ev.text += static_cast<char>(n);
+        }
+    }
+    return ev;
+}
+
+int Tui::width(const std::string& s) {
     int w = 0;
     for (size_t i = 0; i < s.size();) {
-        const unsigned char c = static_cast<unsigned char>(s[i]);
-        if (c < 0x80) {
-            ++w;
-            ++i;
-        } else if ((c & 0xE0) == 0xC0) {
-            w += 1;
-            i += 2;
-        } else if ((c & 0xF0) == 0xE0) {
-            w += 1;
-            i += 3;
-        } else if ((c & 0xF8) == 0xF0) {
-            w += 2;
-            i += 4;
-        } else {
-            ++w;
-            ++i;
-        }
+        w += charWidth(printable(decode(s, i)));
     }
     return w;
 }
 
-std::string Tui::clip(const std::string& s, int width) {
-    if (width <= 0) {
+std::string Tui::clip(const std::string& s, int maxWidth) {
+    if (maxWidth <= 0) {
         return {};
     }
-    if (displayWidth(s) <= width) {
-        return s;
-    }
-    std::string out;
     int w = 0;
+    size_t cut = 0;  // end of the prefix that still leaves room for the ellipsis
     for (size_t i = 0; i < s.size();) {
-        size_t next = i + 1;
-        int cw = 1;
-        const unsigned char c = static_cast<unsigned char>(s[i]);
-        if (c < 0x80) {
-            next = i + 1;
-            cw = 1;
-        } else if ((c & 0xE0) == 0xC0) {
-            next = i + 2;
-            cw = 1;
-        } else if ((c & 0xF0) == 0xE0) {
-            next = i + 3;
-            cw = 1;
-        } else if ((c & 0xF8) == 0xF0) {
-            next = i + 4;
-            cw = 2;
+        w += charWidth(printable(decode(s, i)));
+        if (w > maxWidth) {
+            return s.substr(0, cut) + "…";
         }
-        if (w + cw > width - 1) {
-            break;
-        }
-        out.append(s, i, next - i);
-        w += cw;
-        i = next;
-    }
-    out += "…";
-    return out;
-}
-
-KeyEvent Tui::readKey() {
-    unsigned char c = 0;
-    if (!readByte(c)) {
-        return {Key::Esc, 0};
-    }
-    if (c == 3) {
-        return {Key::CtrlC, 0};
-    }
-    if (c == 9) {
-        return {Key::Tab, 0};
-    }
-    if (c == 10 || c == 13) {
-        return {Key::Enter, 0};
-    }
-    if (c == 127 || c == 8) {
-        return {Key::Backspace, 0};
-    }
-    if (c != 27) {
-        return {Key::Char, static_cast<char>(c)};
-    }
-
-    unsigned char n = 0;
-    if (!waitByte(50, n)) {
-        return {Key::Esc, 0};
-    }
-    if (n == '[') {
-        unsigned char m = 0;
-        if (!waitByte(50, m)) {
-            return {Key::Esc, 0};
-        }
-        switch (m) {
-        case 'A':
-            return {Key::Up, 0};
-        case 'B':
-            return {Key::Down, 0};
-        case 'C':
-            return {Key::Right, 0};
-        case 'D':
-            return {Key::Left, 0};
-        case 'H':
-            return {Key::Home, 0};
-        case 'F':
-            return {Key::End, 0};
-        case 'Z':
-            return {Key::Tab, 0};
-        default:
-            break;
-        }
-        if (m >= '0' && m <= '9') {
-            unsigned char t = 0;
-            if (waitByte(50, t) && t == '~') {
-                if (m == '3') {
-                    return {Key::Delete, 0};
-                }
-                if (m == '5') {
-                    return {Key::PageUp, 0};
-                }
-                if (m == '6') {
-                    return {Key::PageDown, 0};
-                }
-            }
+        if (w <= maxWidth - 1) {
+            cut = i;
         }
     }
-    return {Key::Esc, 0};
-}
-
-int Tui::menu(const std::string& title, const std::vector<std::string>& items, int selected,
-              const std::string& hint) {
-    if (items.empty()) {
-        return -1;
-    }
-    selected = std::clamp(selected, 0, static_cast<int>(items.size()) - 1);
-    int scroll = 0;
-    while (true) {
-        refreshSize();
-        clear();
-        header("SQLite Manager", title);
-        const int boxH = std::min(rows_ - 3, static_cast<int>(items.size()) + 4);
-        const int boxW = std::min(cols_ - 4, 72);
-        const int boxR = 2;
-        const int boxC = 2;
-        box(boxR, boxC, boxH, boxW, title);
-        const int inner = boxH - 4;
-        if (selected < scroll) {
-            scroll = selected;
-        }
-        if (selected >= scroll + inner) {
-            scroll = selected - inner + 1;
-        }
-        for (int i = 0; i < inner && scroll + i < static_cast<int>(items.size()); ++i) {
-            const int idx = scroll + i;
-            const std::string marker = (idx == selected) ? "▸ " : "  ";
-            const std::string line = clip(marker + items[static_cast<size_t>(idx)], boxW - 4);
-            const std::string style = (idx == selected) ? (std::string(BgCyan) + FgBlack + Bold) : std::string(FgWhite);
-            put(boxR + 2 + i, boxC + 2, line, style);
-        }
-        status(hint, std::to_string(selected + 1) + "/" + std::to_string(items.size()));
-        flush();
-
-        const KeyEvent k = readKey();
-        if (k.key == Key::CtrlC) {
-            return -1;
-        }
-        if (k.key == Key::Esc) {
-            return -1;
-        }
-        if (k.key == Key::Up) {
-            selected = (selected + static_cast<int>(items.size()) - 1) % static_cast<int>(items.size());
-        } else if (k.key == Key::Down) {
-            selected = (selected + 1) % static_cast<int>(items.size());
-        } else if (k.key == Key::Home) {
-            selected = 0;
-        } else if (k.key == Key::End) {
-            selected = static_cast<int>(items.size()) - 1;
-        } else if (k.key == Key::Enter) {
-            return selected;
-        } else if (k.key == Key::Char && k.ch >= '1' && k.ch <= '9') {
-            const int n = k.ch - '1';
-            if (n < static_cast<int>(items.size())) {
-                return n;
-            }
-        }
-    }
-}
-
-std::string Tui::prompt(const std::string& title, const std::string& label, const std::string& initial,
-                        bool allowEmpty) {
-    std::string value = initial;
-    while (true) {
-        refreshSize();
-        clear();
-        header("SQLite Manager", title);
-        box(3, 2, 8, std::min(cols_ - 4, 78), title);
-        put(5, 4, clip(label, cols_ - 10), FgYellow);
-        const int fieldW = std::min(cols_ - 10, 70);
-        move(6, 4);
-        buf_ += "┌";
-        for (int i = 0; i < fieldW; ++i) {
-            buf_ += "─";
-        }
-        buf_ += "┐";
-        move(7, 4);
-        buf_ += "│";
-        const std::string shown = clip(value, fieldW - 1);
-        buf_ += shown;
-        buf_.append(static_cast<size_t>(std::max(0, fieldW - displayWidth(shown))), ' ');
-        buf_ += "│";
-        move(8, 4);
-        buf_ += "└";
-        for (int i = 0; i < fieldW; ++i) {
-            buf_ += "─";
-        }
-        buf_ += "┘";
-        status("Enter confirm  Esc cancel  Backspace delete",
-               allowEmpty ? "empty allowed" : "value required");
-        showCursor();
-        move(7, 5 + displayWidth(shown));
-        flush();
-        hideCursor();
-
-        const KeyEvent k = readKey();
-        if (k.key == Key::Esc || k.key == Key::CtrlC) {
-            return {};
-        }
-        if (k.key == Key::Enter) {
-            if (!value.empty() || allowEmpty) {
-                return value;
-            }
-        } else if (k.key == Key::Backspace) {
-            if (!value.empty()) {
-                value.pop_back();
-            }
-        } else if (k.key == Key::Char && k.ch >= 32) {
-            value.push_back(k.ch);
-        }
-    }
-}
-
-bool Tui::form(const std::string& title, std::vector<FormField>& fields) {
-    if (fields.empty()) {
-        return false;
-    }
-    const std::vector<FormField> originals = fields;
-    const int nFields = static_cast<int>(fields.size());
-    int focus = 0;
-    int cursor = static_cast<int>(fields[0].value.size());
-    int hscroll = 0;
-    int vscroll = 0;
-    std::string snapshot = fields[0].value;
-    constexpr int kSave = -1;
-    constexpr int kCancel = -2;
-
-    auto clampCursor = [&]() {
-        if (focus < 0) {
-            return;
-        }
-        cursor = std::clamp(cursor, 0, static_cast<int>(fields[static_cast<size_t>(focus)].value.size()));
-    };
-
-    auto landOnField = [&](int idx) {
-        focus = idx;
-        snapshot = fields[static_cast<size_t>(focus)].value;
-        cursor = static_cast<int>(snapshot.size());
-        hscroll = 0;
-    };
-
-    while (true) {
-        refreshSize();
-        clear();
-        header("SQLite Manager", title);
-        const int boxH = std::max(8, rows_ - 2);
-        box(1, 0, boxH, cols_, title);
-
-        const int fieldW = std::max(10, cols_ - 8);
-        const int blockH = 4;
-        const int listTop = 2;
-        const int listBottom = rows_ - 4;
-        const int viewH = std::max(blockH, listBottom - listTop);
-        const int visibleBlocks = std::max(1, viewH / blockH);
-
-        if (focus >= 0) {
-            if (focus < vscroll) {
-                vscroll = focus;
-            }
-            if (focus >= vscroll + visibleBlocks) {
-                vscroll = focus - visibleBlocks + 1;
-            }
-        }
-
-        for (int i = 0; i < visibleBlocks && vscroll + i < nFields; ++i) {
-            const int idx = vscroll + i;
-            const int r = listTop + i * blockH;
-            if (r + 3 >= listBottom) {
-                break;
-            }
-            const auto& f = fields[static_cast<size_t>(idx)];
-            const bool hi = focus == idx;
-            std::string caption = f.label;
-            if (!f.hint.empty()) {
-                caption += "  ·  " + f.hint;
-            }
-            put(r, 2, clip(caption, cols_ - 6), hi ? (std::string(Bold) + FgYellow) : std::string(FgCyan));
-
-            move(r + 1, 2);
-            buf_ += hi ? "┏" : "┌";
-            for (int x = 0; x < fieldW; ++x) {
-                buf_ += hi ? "━" : "─";
-            }
-            buf_ += hi ? "┓" : "┐";
-
-            std::string& value = fields[static_cast<size_t>(idx)].value;
-            int start = 0;
-            if (hi) {
-                cursor = std::clamp(cursor, 0, static_cast<int>(value.size()));
-                if (cursor < hscroll) {
-                    hscroll = cursor;
-                }
-                if (cursor - hscroll >= fieldW) {
-                    hscroll = std::max(0, cursor - fieldW + 1);
-                }
-                start = hscroll;
-            }
-            std::string shown;
-            if (start < static_cast<int>(value.size())) {
-                const std::string rest = value.substr(static_cast<size_t>(start));
-                if (hi) {
-                    shown = rest;
-                    while (displayWidth(shown) > fieldW && !shown.empty()) {
-                        shown.pop_back();
-                    }
-                } else {
-                    shown = clip(rest, fieldW);
-                }
-            }
-            const std::string padShown =
-                shown + std::string(static_cast<size_t>(std::max(0, fieldW - displayWidth(shown))), ' ');
-            move(r + 2, 2);
-            buf_ += hi ? "┃" : "│";
-            buf_ += hi ? (std::string(BgCyan) + FgBlack) : std::string(FgWhite);
-            buf_ += padShown;
-            buf_ += Reset;
-            buf_ += hi ? "┃" : "│";
-
-            move(r + 3, 2);
-            buf_ += hi ? "┗" : "└";
-            for (int x = 0; x < fieldW; ++x) {
-                buf_ += hi ? "━" : "─";
-            }
-            buf_ += hi ? "┛" : "┘";
-        }
-
-        const bool saveHi = focus == kSave;
-        const bool cancelHi = focus == kCancel;
-        put(rows_ - 3, 4, "[ Save ]",
-            saveHi ? (std::string(BgCyan) + FgBlack + Bold) : std::string(FgGreen));
-        put(rows_ - 3, 16, "[ Cancel ]",
-            cancelHi ? (std::string(BgCyan) + FgBlack + Bold) : std::string(FgWhite));
-
-        const std::string pos = focus >= 0
-                                    ? (std::to_string(focus + 1) + "/" + std::to_string(nFields))
-                                    : (saveHi ? "Save" : "Cancel");
-        status("↑↓ fields  type to edit  Esc revert field / cancel  Enter next or save", pos);
-
-        if (focus >= 0) {
-            const int i = focus - vscroll;
-            const int r = listTop + i * blockH;
-            showCursor();
-            const int curCol = 3 + (cursor - hscroll);
-            move(r + 2, std::clamp(curCol, 3, 2 + fieldW));
-        } else {
-            hideCursor();
-        }
-        flush();
-        hideCursor();
-
-        const KeyEvent k = readKey();
-        if (k.key == Key::CtrlC) {
-            fields = originals;
-            return false;
-        }
-        if (k.key == Key::Esc) {
-            if (focus >= 0 && fields[static_cast<size_t>(focus)].value != snapshot) {
-                fields[static_cast<size_t>(focus)].value = snapshot;
-                cursor = static_cast<int>(snapshot.size());
-                hscroll = 0;
-                continue;
-            }
-            fields = originals;
-            return false;
-        }
-        if (k.key == Key::Up) {
-            if (focus == kSave || focus == kCancel) {
-                landOnField(nFields - 1);
-            } else if (focus > 0) {
-                landOnField(focus - 1);
-            }
-        } else if (k.key == Key::Down || k.key == Key::Tab) {
-            if (focus >= 0 && focus < nFields - 1) {
-                landOnField(focus + 1);
-            } else if (focus == nFields - 1) {
-                focus = kSave;
-            } else if (focus == kSave) {
-                focus = kCancel;
-            }
-        } else if (k.key == Key::Left) {
-            if (focus == kCancel) {
-                focus = kSave;
-            } else if (focus >= 0) {
-                clampCursor();
-                if (cursor > 0) {
-                    --cursor;
-                }
-            }
-        } else if (k.key == Key::Right) {
-            if (focus == kSave) {
-                focus = kCancel;
-            } else if (focus >= 0) {
-                clampCursor();
-                if (cursor < static_cast<int>(fields[static_cast<size_t>(focus)].value.size())) {
-                    ++cursor;
-                }
-            }
-        } else if (k.key == Key::Home && focus >= 0) {
-            cursor = 0;
-        } else if (k.key == Key::End && focus >= 0) {
-            cursor = static_cast<int>(fields[static_cast<size_t>(focus)].value.size());
-        } else if (k.key == Key::PageUp && nFields > 0) {
-            landOnField(std::max(0, (focus >= 0 ? focus : nFields - 1) - visibleBlocks));
-        } else if (k.key == Key::PageDown && nFields > 0) {
-            if (focus < 0) {
-                continue;
-            }
-            landOnField(std::min(nFields - 1, focus + visibleBlocks));
-        } else if (k.key == Key::Enter) {
-            if (focus == kSave) {
-                return true;
-            }
-            if (focus == kCancel) {
-                fields = originals;
-                return false;
-            }
-            if (focus >= 0 && focus < nFields - 1) {
-                landOnField(focus + 1);
-            } else {
-                focus = kSave;
-            }
-        } else if (k.key == Key::Backspace && focus >= 0) {
-            auto& value = fields[static_cast<size_t>(focus)].value;
-            clampCursor();
-            if (cursor > 0) {
-                value.erase(static_cast<size_t>(cursor - 1), 1);
-                --cursor;
-            }
-        } else if (k.key == Key::Delete && focus >= 0) {
-            auto& value = fields[static_cast<size_t>(focus)].value;
-            clampCursor();
-            if (cursor < static_cast<int>(value.size())) {
-                value.erase(static_cast<size_t>(cursor), 1);
-            }
-        } else if (k.key == Key::Char && k.ch >= 32 && focus >= 0) {
-            auto& value = fields[static_cast<size_t>(focus)].value;
-            clampCursor();
-            value.insert(value.begin() + cursor, k.ch);
-            ++cursor;
-        } else if (k.key == Key::Char && (k.ch == 's' || k.ch == 'S') && focus < 0) {
-            return true;
-        }
-    }
-}
-
-bool Tui::confirm(const std::string& title, const std::string& message) {
-    int sel = 0;
-    while (true) {
-        refreshSize();
-        clear();
-        header("SQLite Manager", title);
-        box(4, 4, 9, std::min(cols_ - 8, 64), title);
-        put(6, 6, clip(message, std::min(cols_ - 12, 56)), FgYellow);
-        const std::string yes = sel == 0 ? "[ Yes ]" : "  Yes  ";
-        const std::string no = sel == 1 ? "[ No  ]" : "  No   ";
-        put(8, 8, yes, sel == 0 ? (std::string(BgCyan) + FgBlack + Bold) : std::string(FgWhite));
-        put(8, 18, no, sel == 1 ? (std::string(BgCyan) + FgBlack + Bold) : std::string(FgWhite));
-        status("←→ choose  Enter confirm  Esc cancel");
-        flush();
-        const KeyEvent k = readKey();
-        if (k.key == Key::Esc || k.key == Key::CtrlC) {
-            return false;
-        }
-        if (k.key == Key::Left || k.key == Key::Right || k.key == Key::Tab) {
-            sel = 1 - sel;
-        } else if (k.key == Key::Enter) {
-            return sel == 0;
-        } else if (k.key == Key::Char && (k.ch == 'y' || k.ch == 'Y')) {
-            return true;
-        } else if (k.key == Key::Char && (k.ch == 'n' || k.ch == 'N')) {
-            return false;
-        }
-    }
-}
-
-void Tui::message(const std::string& title, const std::string& text) {
-    refreshSize();
-    clear();
-    header("SQLite Manager", title);
-    box(3, 2, std::min(rows_ - 5, 12), std::min(cols_ - 4, 78), title);
-    int row = 5;
-    std::string rest = text;
-    const int width = std::min(cols_ - 10, 70);
-    while (!rest.empty() && row < rows_ - 4) {
-        put(row++, 4, clip(rest, width));
-        if (static_cast<int>(rest.size()) <= width) {
-            break;
-        }
-        rest = rest.substr(static_cast<size_t>(width));
-    }
-    status("Press any key to continue");
-    flush();
-    readKey();
-}
-
-void Tui::waitStatus(const std::string& text) {
-    status(text);
-    flush();
+    return s;
 }
