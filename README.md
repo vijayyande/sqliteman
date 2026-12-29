@@ -1,4 +1,4 @@
-# sqliteman
+# sqliteman  and dbman
 
 Console SQLite manager with keyboard-driven menus. Open or create a database, design tables, browse and edit rows in a scrolling form, build `SELECT` queries visually, or run SQL by hand.
 
@@ -16,10 +16,11 @@ It needs a real terminal (TTY). Arrow keys, Enter, and Esc are the main controls
 - SQL console for arbitrary statements
 - Bound parameters for row changes and query-builder filters (values are not concatenated into SQL)
 
-<img width="1155" height="660" alt="image" src="https://github.com/user-attachments/assets/ead7fe24-7a20-4285-a134-1a9e1457d0a5" />
+<img width="1856" height="919" alt="image" src="https://github.com/user-attachments/assets/94726aea-ccbb-4799-8186-aefa3afc930f" />
 
-<img width="1157" height="665" alt="image" src="https://github.com/user-attachments/assets/6ca101cf-948b-466c-aad7-204f8b043413" />
+<img width="1857" height="918" alt="image" src="https://github.com/user-attachments/assets/73ae28cb-37df-4f88-8cae-e51ec0a9ce6d" />
 
+<img width="1857" height="917" alt="image" src="https://github.com/user-attachments/assets/8d370799-59e0-4e78-8dc1-f7503fa5fafa" />
 
 
 ## Requirements
