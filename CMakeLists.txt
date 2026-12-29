@@ -18,6 +18,7 @@ set(SQLITE_AMALGAMATION_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/sqlite" CAC
     "Folder containing sqlite3.c and sqlite3.h")
 
 include(CheckCXXSourceCompiles)
+find_package(Threads REQUIRED)
 
 set(COMMON_SOURCES
     src/main.cpp
@@ -52,15 +53,21 @@ if(NOT MSVC)
     endif()
 
     # Many distributions do not install static system libraries: link what is there.
-    set(LINK_TEST "#include <string>\nint main(int argc, char**) { return static_cast<int>(std::string(argc, 'x').size()) - argc; }")
-    set(CMAKE_REQUIRED_LINK_OPTIONS -static)
-    check_cxx_source_compiles("${LINK_TEST}" CAN_LINK_STATIC)
-    set(CMAKE_REQUIRED_LINK_OPTIONS -static-libgcc -static-libstdc++)
-    check_cxx_source_compiles("${LINK_TEST}" CAN_LINK_STATIC_RUNTIME)
+    # Test exactly the options and libraries configure_app uses: GCC 16 on Fedora passed a simpler
+    # test and then failed to link the program.
+    set(STATIC_OPTIONS -static)
+    set(STATIC_RUNTIME_OPTIONS -static-libgcc -static-libstdc++)
+    set(CMAKE_REQUIRED_LIBRARIES ${FS_LIBRARY} Threads::Threads ${CMAKE_DL_LIBS})
+    if(NOT WIN32)
+        list(APPEND CMAKE_REQUIRED_LIBRARIES m)
+    endif()
+    set(CMAKE_REQUIRED_LINK_OPTIONS ${STATIC_OPTIONS})
+    check_cxx_source_compiles("${FS_TEST}" CAN_LINK_STATIC)
+    set(CMAKE_REQUIRED_LINK_OPTIONS ${STATIC_RUNTIME_OPTIONS})
+    check_cxx_source_compiles("${FS_TEST}" CAN_LINK_STATIC_RUNTIME)
     unset(CMAKE_REQUIRED_LINK_OPTIONS)
+    unset(CMAKE_REQUIRED_LIBRARIES)
 endif()
-
-find_package(Threads REQUIRED)
 
 # ---- SQLite -------------------------------------------------------------------
 if(USE_SYSTEM_SQLITE)
@@ -107,10 +114,10 @@ function(configure_app target static_link)
     if(MSVC)
         target_compile_options(${target} PRIVATE /utf-8)
     elseif(static_link AND CAN_LINK_STATIC)
-        target_link_options(${target} PRIVATE -static -static-libgcc -static-libstdc++)
+        target_link_options(${target} PRIVATE ${STATIC_OPTIONS})
         message(STATUS "${target}: fully static")
     elseif(CAN_LINK_STATIC_RUNTIME)
-        target_link_options(${target} PRIVATE -static-libgcc -static-libstdc++)
+        target_link_options(${target} PRIVATE ${STATIC_RUNTIME_OPTIONS})
         message(STATUS "${target}: needs only the C library at run time")
     else()
         message(STATUS "${target}: uses the system's C and C++ libraries")
