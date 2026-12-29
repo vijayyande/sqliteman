@@ -1,14 +1,23 @@
-cmake_minimum_required(VERSION 3.18)
+cmake_minimum_required(VERSION 3.16)
 
 project(sqliteman VERSION 2.1.0 LANGUAGES C CXX)
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# sqliteman: SQLite files only, one static binary.
+# sqliteman: SQLite files only, one static binary where static system libraries exist.
 # dbman:     the same screens for SQLite plus any database with an ODBC driver
 #            (PostgreSQL, MySQL/MariaDB, SQL Server, Oracle, Db2, Access, ...).
-option(BUILD_DBMAN "Also build dbman, the multi-database program (needs ODBC)" ON)
+option(BUILD_DBMAN "Also build dbman, the multi-database program (needs the ODBC headers)" ON)
+option(USE_SYSTEM_SQLITE "Use the system's SQLite instead of the bundled source" OFF)
+set(SQLITE_AMALGAMATION_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/sqlite" CACHE PATH
+    "Folder containing sqlite3.c and sqlite3.h")
+
+include(CheckCXXSourceCompiles)
 
 set(COMMON_SOURCES
     src/main.cpp
@@ -24,28 +33,63 @@ set(COMMON_SOURCES
     src/tabledialog.cpp
 )
 
-# SQLite is linked statically: either the system's libsqlite3.a, or compiled
-# from the amalgamation with -DSQLITE_AMALGAMATION_DIR=<folder with sqlite3.c>.
-set(SQLITE_AMALGAMATION_DIR "" CACHE PATH "Folder containing sqlite3.c and sqlite3.h")
+# ---- what this compiler can do ------------------------------------------------
+set(FS_TEST "#include <filesystem>
+int main(int argc, char** argv) { return std::filesystem::exists(argv[argc - 1]) ? 0 : 1; }")
+set(FS_LIBRARY "")
+if(NOT MSVC)
+    check_cxx_source_compiles("${FS_TEST}" HAVE_FILESYSTEM)
+    if(NOT HAVE_FILESYSTEM)
+        # GCC 8 (AlmaLinux 8, Debian 10) keeps std::filesystem in a library of its own.
+        set(CMAKE_REQUIRED_LIBRARIES stdc++fs)
+        check_cxx_source_compiles("${FS_TEST}" HAVE_FILESYSTEM_IN_STDCXXFS)
+        unset(CMAKE_REQUIRED_LIBRARIES)
+        if(NOT HAVE_FILESYSTEM_IN_STDCXXFS)
+            message(FATAL_ERROR "This compiler has no C++17 <filesystem>. GCC 8 or newer is needed; "
+                                "choose another one with -DCMAKE_CXX_COMPILER=g++-13, for example.")
+        endif()
+        set(FS_LIBRARY stdc++fs)
+    endif()
 
-if(SQLITE_AMALGAMATION_DIR)
-    add_library(sqlite3_amalgamation STATIC ${SQLITE_AMALGAMATION_DIR}/sqlite3.c)
-    target_include_directories(sqlite3_amalgamation PUBLIC ${SQLITE_AMALGAMATION_DIR})
-    set(SQLITE_TARGET sqlite3_amalgamation)
-else()
-    find_path(SQLITE3_INCLUDE_DIR NAMES sqlite3.h REQUIRED)
-    find_library(SQLITE3_STATIC_LIBRARY NAMES libsqlite3.a REQUIRED)
-    add_library(sqlite3_system INTERFACE)
-    target_include_directories(sqlite3_system INTERFACE ${SQLITE3_INCLUDE_DIR})
-    target_link_libraries(sqlite3_system INTERFACE ${SQLITE3_STATIC_LIBRARY})
-    set(SQLITE_TARGET sqlite3_system)
+    # Many distributions do not install static system libraries: link what is there.
+    set(LINK_TEST "#include <string>\nint main(int argc, char**) { return static_cast<int>(std::string(argc, 'x').size()) - argc; }")
+    set(CMAKE_REQUIRED_LINK_OPTIONS -static)
+    check_cxx_source_compiles("${LINK_TEST}" CAN_LINK_STATIC)
+    set(CMAKE_REQUIRED_LINK_OPTIONS -static-libgcc -static-libstdc++)
+    check_cxx_source_compiles("${LINK_TEST}" CAN_LINK_STATIC_RUNTIME)
+    unset(CMAKE_REQUIRED_LINK_OPTIONS)
 endif()
 
 find_package(Threads REQUIRED)
 
+# ---- SQLite -------------------------------------------------------------------
+if(USE_SYSTEM_SQLITE)
+    find_path(SQLITE3_INCLUDE_DIR NAMES sqlite3.h)
+    find_library(SQLITE3_LIBRARY NAMES sqlite3)
+    if(NOT SQLITE3_INCLUDE_DIR OR NOT SQLITE3_LIBRARY)
+        message(FATAL_ERROR "The system's SQLite development files were not found")
+    endif()
+    add_library(sqlite3_lib INTERFACE)
+    target_include_directories(sqlite3_lib INTERFACE ${SQLITE3_INCLUDE_DIR})
+    target_link_libraries(sqlite3_lib INTERFACE ${SQLITE3_LIBRARY})
+    set(CAN_LINK_STATIC FALSE)
+else()
+    if(NOT EXISTS "${SQLITE_AMALGAMATION_DIR}/sqlite3.c")
+        message(FATAL_ERROR "sqlite3.c was not found in SQLITE_AMALGAMATION_DIR (${SQLITE_AMALGAMATION_DIR})")
+    endif()
+    add_library(sqlite3_lib STATIC ${SQLITE_AMALGAMATION_DIR}/sqlite3.c)
+    target_include_directories(sqlite3_lib PUBLIC ${SQLITE_AMALGAMATION_DIR})
+    # The features distributions enable, so their databases open here too.
+    target_compile_definitions(sqlite3_lib PRIVATE SQLITE_ENABLE_FTS3 SQLITE_ENABLE_FTS3_PARENTHESIS
+        SQLITE_ENABLE_FTS5 SQLITE_ENABLE_RTREE SQLITE_ENABLE_MATH_FUNCTIONS SQLITE_ENABLE_DBSTAT_VTAB
+        SQLITE_OMIT_LOAD_EXTENSION)
+    target_link_libraries(sqlite3_lib PUBLIC Threads::Threads)
+endif()
+
+# ---- programs -----------------------------------------------------------------
 function(configure_app target static_link)
     target_include_directories(${target} PRIVATE src)
-    target_link_libraries(${target} PRIVATE ${SQLITE_TARGET} Threads::Threads ${CMAKE_DL_LIBS})
+    target_link_libraries(${target} PRIVATE sqlite3_lib ${FS_LIBRARY} Threads::Threads ${CMAKE_DL_LIBS})
     if(WIN32)
         # MSVC merges a manifest file into its own; MinGW takes it as a resource.
         if(MSVC)
@@ -59,8 +103,14 @@ function(configure_app target static_link)
     endif()
     if(MSVC)
         target_compile_options(${target} PRIVATE /utf-8)
-    elseif(static_link)
+    elseif(static_link AND CAN_LINK_STATIC)
         target_link_options(${target} PRIVATE -static -static-libgcc -static-libstdc++)
+        message(STATUS "${target}: fully static")
+    elseif(CAN_LINK_STATIC_RUNTIME)
+        target_link_options(${target} PRIVATE -static-libgcc -static-libstdc++)
+        message(STATUS "${target}: needs only the C library at run time")
+    else()
+        message(STATUS "${target}: uses the system's C and C++ libraries")
     endif()
     install(TARGETS ${target} RUNTIME DESTINATION bin)
 endfunction()
@@ -73,17 +123,16 @@ if(BUILD_DBMAN)
         set(ODBC_LIBRARIES odbc32 odbccp32 ws2_32)
         set(ODBC_FOUND TRUE)
     else()
-        find_path(ODBC_INCLUDE_DIR NAMES sql.h)
-        find_library(ODBC_LIBRARY NAMES odbc)
-        if(ODBC_INCLUDE_DIR AND ODBC_LIBRARY)
-            set(ODBC_LIBRARIES ${ODBC_LIBRARY})
+        # Only the headers: the library is loaded at run time (src/odbcapi.cpp).
+        find_path(ODBC_INCLUDE_DIR NAMES sqlucode.h)
+        if(ODBC_INCLUDE_DIR)
             set(ODBC_FOUND TRUE)
         else()
-            message(STATUS "ODBC not found (install unixodbc-dev): dbman is not built")
+            message(STATUS "ODBC headers not found (install unixodbc-dev or unixODBC-devel): dbman is not built")
         endif()
     endif()
     if(ODBC_FOUND)
-        add_executable(dbman ${COMMON_SOURCES} src/odbc.cpp src/connect.cpp src/odbctest.cpp
+        add_executable(dbman ${COMMON_SOURCES} src/odbc.cpp src/odbcapi.cpp src/connect.cpp src/odbctest.cpp
             src/serverdb.cpp src/pgdb.cpp src/mydb.cpp src/dynlib.cpp src/servertest.cpp
             src/net.cpp src/redis.cpp src/nosqlui.cpp src/mongo.cpp src/mongoui.cpp)
         target_compile_definitions(dbman PRIVATE SQLMAN_ODBC SQLMAN_MONGO)
@@ -91,7 +140,7 @@ if(BUILD_DBMAN)
             target_include_directories(dbman PRIVATE ${ODBC_INCLUDE_DIR})
         endif()
         target_link_libraries(dbman PRIVATE ${ODBC_LIBRARIES})
-        # unixODBC loads drivers at run time, so it cannot be linked statically.
+        # Database clients and ODBC drivers are loaded at run time, which a fully static program cannot do.
         configure_app(dbman "${WIN32}")
     endif()
 endif()

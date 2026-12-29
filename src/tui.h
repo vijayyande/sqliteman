@@ -28,6 +28,9 @@ enum class Key {
     F3,
     F4,
     F5,
+    PrevTab,    // F6, Ctrl+PageUp or Alt+Left
+    NextTab,    // F7, Ctrl+PageDown or Alt+Right
+    TabNumber,  // Alt+1 to Alt+9; the digit is in `text`
     Resize,
 };
 
@@ -136,7 +139,9 @@ public:
     void shadow(const Rect& r);
     void setCursor(int y, int x);
 
+    // While tabs are set, the title bar shows them in place of `title`.
     void titleBar(const std::string& title, const std::string& subtitle);
+    void setTabs(std::vector<std::string> names, int active);
     // `hints` is "key:action|key:action".
     void statusBar(const std::string& hints, const std::string& right = {});
 
@@ -157,6 +162,8 @@ private:
     int cursorY_ = -1;
     int cursorX_ = -1;
     bool fullRedraw_ = true;
+    std::vector<std::string> tabs_;
+    int activeTab_ = 0;
     std::vector<Cell> back_;
     std::vector<Cell> front_;
 };

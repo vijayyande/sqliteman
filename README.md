@@ -6,14 +6,15 @@ It builds two programs from the same screens:
 
 | Program | Databases | Needs at run time |
 | --- | --- | --- |
-| `sqliteman` | SQLite files | nothing (one static file) |
-| `dbman` | SQLite files, **PostgreSQL**, **MySQL / MariaDB** (built in), anything with an ODBC driver (SQL Server, Oracle, Db2, Access, …), and the NoSQL stores **Redis** and **MongoDB** | the client library of PostgreSQL or MySQL if you use them (`libpq`, `libmariadb`), or the ODBC driver of your database |
+| `sqliteman` | SQLite files | nothing when the static C library is installed at build time (one static file) |
+| `dbman` | SQLite files, **PostgreSQL**, **MySQL / MariaDB** and databases compatible with them (built in), anything with an ODBC driver (SQL Server, Oracle, Db2, Firebird, Snowflake, ClickHouse, DuckDB, Access, …), and the NoSQL stores **Redis** and **MongoDB** | the client library of PostgreSQL or MySQL if you use them (`libpq`, `libmariadb`), or the ODBC driver of your database |
 
 ## Features
 
 - **Recent files** on the start screen: the last 10 databases (and, in `dbman`, server connections), remembered between runs
 - **File browser** with sizes, dates, type-to-search, hidden-file and databases-only filters, drive switching on Windows, and a preview of the tables inside a database
 - **Workspace** with a table/view list, structure panel and live data preview
+- **Tabs**: keep several tables, SQL consoles and query builders open at once; each keeps its filter, text and results while you work in another
 - **Data grid** with sorting, filtering, paging and CSV export
 - **One-screen dialogs**: a connection form shows host, port, database, user and password together with a **Test** button (`Ctrl+T`), and creating a table is a single screen with the name and a row per column (type, PK, NOT NULL, UNIQUE, default)
 - **Row editor dialog** for editing, inserting and copying rows, with explicit NULL, column defaults and a multi-line editor
@@ -24,22 +25,22 @@ It builds two programs from the same screens:
 
 ## Build
 
-SQLite is linked statically. Either compile it from the [amalgamation](https://sqlite.org/download.html) by passing the folder that holds `sqlite3.c` and `sqlite3.h` (needed on Windows), or use the system's `libsqlite3.a` (Linux).
+SQLite 3.46.1 is bundled in `third_party/sqlite` and compiled in, so every system gets the same version and features. `-DSQLITE_AMALGAMATION_DIR=<folder>` builds with another copy and `-DUSE_SYSTEM_SQLITE=ON` uses the system's.
 
 Each platform has a script that builds and self-tests both programs. It first looks for the tools it needs; if any are missing it lists them with the command that installs them and asks before running it. Both scripts can be run any number of times.
 
 ### Windows (MinGW-w64)
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File build-windows.ps1 -SqliteDir C:\path\to\sqlite
+powershell -ExecutionPolicy Bypass -File build-windows.ps1
 ```
 
-It needs CMake, Ninja, a MinGW-w64 `g++` and the SQLite amalgamation. The results are `build-windows\sqliteman.exe` and `build-windows\dbman.exe`.
+It needs CMake, Ninja and a MinGW-w64 `g++`. The results are `build-windows\sqliteman.exe` and `build-windows\dbman.exe`.
 
 By hand, with the tools on `PATH`:
 
 ```powershell
-cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -S . -B build-windows -DSQLITE_AMALGAMATION_DIR=C:/path/to/sqlite
+cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -S . -B build-windows
 ```
 
 ```powershell
@@ -51,10 +52,21 @@ The sources also carry MSVC settings, but only MinGW has been built here. Add `-
 ### Linux
 
 ```bash
-bash build-linux.sh
+sh build-linux.sh
 ```
 
-It knows `apt`, `dnf`, `pacman`, `zypper` and `apk`. On Ubuntu it needs `g++`, `make`, `cmake` and `libsqlite3-dev`, plus `unixodbc-dev` for `dbman`. The results are `build-linux/sqliteman` and `build-linux/dbman`, with the log in `build-linux/build.log`.
+It is meant for AlmaLinux, Rocky, CentOS Stream and RHEL 8 or newer, Fedora, Ubuntu 20.04 or newer, Debian 11 or newer, Arch, openSUSE and Alpine, using `apt`, `dnf`, `pacman`, `zypper` or `apk`. Add `-y` to install missing packages without being asked. The results are `build-linux/sqliteman` and `build-linux/dbman`, with the log in `build-linux/build.log`.
+
+It needs a compiler with C++17 `<filesystem>` (GCC 8 or newer), `make` and CMake 3.16. Two things are optional:
+
+| | Ubuntu, Debian | AlmaLinux, Rocky, Fedora | Without it |
+| --- | --- | --- | --- |
+| ODBC headers | `unixodbc-dev` | `unixODBC-devel` | only `sqliteman` is built |
+| Static C and C++ libraries | `libc6-dev`, `g++` | `glibc-static`, `libstdc++-static` (repository `crb`, or `powertools` on version 8) | the programs depend on the libraries of the system they were built on |
+
+**One binary for many distributions.** With the static libraries, `sqliteman` is fully static and runs on any Linux of the same processor type. `dbman` has to load database drivers at run time, so it needs glibc of the version it was built with or newer: build it on the oldest system you want to support. Built on AlmaLinux 8 it needs glibc 2.28. On Alpine, build it there. unixODBC, `libpq` and `libmariadb` are looked for only when you use them, so `dbman` starts without them.
+
+`.github/workflows/linux.yml` builds and self-tests on most of these distributions, and runs the AlmaLinux 8 binaries on the others.
 
 The `build/` folder in the repository holds an older Linux build of the previous version.
 
@@ -65,7 +77,8 @@ sqliteman                    start screen
 sqliteman data.sqlite        open (or create) a database
 sqliteman --self-test        check the database layer
 dbman                        start screen with "Connect to a database server…"
-dbman postgresql://me@host:5432/db      connect directly (also mysql://, mariadb://)
+dbman postgresql://me@host:5432/db      connect directly (also mysql://, mariadb://, cockroachdb://,
+                                        yugabytedb://, redshift://, tidb://)
 dbman redis://host:6379/0               browse a Redis server
 dbman mongodb://me@host:27017/db        browse a MongoDB server
 dbman "Driver={PostgreSQL Unicode};Server=host;Database=db;UID=me"   an ODBC connection string
@@ -88,11 +101,15 @@ Choose **Connect to a database server…** (SQL databases) or **Connect to Redis
 | PostgreSQL | `libpq.dll` / `libpq.so.5` | Linux: `libpq5`. Windows: the PostgreSQL `bin` folder or a copy of `libpq.dll` next to `dbman.exe` |
 | MySQL, MariaDB | `libmariadb.dll` / `libmariadb.so.3`, else `libmysqlclient` | Linux: `libmariadb3`. Windows: MariaDB Connector/C |
 
-Set `DBMAN_LIBPQ` or `DBMAN_LIBMYSQL` to a full path to use a library elsewhere. MySQL 8 servers that use `caching_sha2_password` need a recent `libmariadb` (3.x) or a user created with `mysql_native_password`. TLS is whatever the client library negotiates.
+Set `DBMAN_LIBPQ` or `DBMAN_LIBMYSQL` to a full path to use a library elsewhere. The same drivers reach databases that speak these protocols. CockroachDB, YugabyteDB, Amazon Redshift, TiDB and SingleStore have their own entries with the usual port filled in; for TimescaleDB, Supabase, Neon or Aurora choose PostgreSQL or MySQL.
+
+MySQL 8 servers that use `caching_sha2_password` need a recent `libmariadb` (3.x) or a user created with `mysql_native_password`. TLS is whatever the client library negotiates.
 
 ### ODBC (everything else)
 
-Pick a configured data source (DSN), an installed driver, or type a connection string. For a driver, `dbman` asks for host, port, database and user, and builds the string. You need the ODBC driver installed: for example *ODBC Driver for SQL Server* or Oracle's. On Linux, register drivers with unixODBC (`odbcinst -j`).
+SQL Server / Azure SQL, Oracle, Db2, Firebird, Snowflake, ClickHouse and DuckDB have their own entries. Each finds its installed driver, or tells you which one to install. On Linux an installed FreeTDS, Firebird, ClickHouse or DuckDB driver is found even when it is not registered.
+
+Otherwise pick a configured data source (DSN), an installed driver, or type a connection string. For a driver, `dbman` asks for host, port, database and user, and builds the string. You need the ODBC driver installed: for example *ODBC Driver for SQL Server* or Oracle's. On Linux, install unixODBC (`unixodbc`, or `unixODBC` on AlmaLinux and Fedora) and register drivers with it (`odbcinst -j`); `DBMAN_LIBODBC` can name another `libodbc.so.2`. ODBC drivers are loaded at run time and cannot be linked in statically.
 
 ### Behaviour for all SQL databases
 
@@ -102,6 +119,8 @@ Pick a configured data source (DSN), an installed driver, or type a connection s
 - Tables outside the default schema appear as `schema.table`; system schemas are hidden.
 
 ### Redis
+
+Also for servers that speak its protocol, such as Valkey and KeyDB.
 
 A key list with filter, and a value view for strings, hashes, lists, sets, sorted sets and streams. You can create, edit, rename and delete keys, set expiry, switch database, and run any command with `:`.
 
@@ -121,7 +140,8 @@ Limits: MongoDB 3.6 or newer; login with SCRAM-SHA-256 (the default for users cr
 - **One-screen forms:** the new-table dialog, and the connection form with PostgreSQL (no server) and MongoDB (test server). The MySQL, Redis and ODBC versions of the form have not been run since it replaced the old prompts.
 - **MongoDB:** the codec, hashing and login maths against published test vectors, and the screens against a test server written independently of this code. **Not yet tried against a real MongoDB.**
 - **PostgreSQL:** the library loads and reports connection errors, but **no PostgreSQL server was available**, so the query path is untested.
-- **Linux:** not built or run yet.
+- **CockroachDB, YugabyteDB, Redshift, TiDB, SingleStore, SQL Server, Oracle, Db2, Firebird, Snowflake, ClickHouse and DuckDB:** the entries and forms exist, but **none has been tried against a real server**.
+- **Linux:** the build script's logic was tested with stand-in tools, but nothing has been compiled or run on Linux since the portability changes.
 
 Use a terminal with 256 colours and a font with box-drawing characters (Windows Terminal works well).
 
@@ -134,6 +154,7 @@ Use a terminal with 256 colours and a font with box-drawing characters (Windows 
 | Start screen | `Enter` open · `1`–`9` open a recent file · `Del` remove it from the list · `t` theme |
 | File browser | `Enter` open · `←` parent · type to search · `F2` only databases · `F3` hidden · `F4` go to path · `F5` new database |
 | Workspace | `Enter` data · `v` query builder · `:` SQL · `n` new table · `s` structure · `F2` rename · `Del` drop · `o` open |
+| Tabs (workspace) | `F7` / `F6` next / previous (also `Ctrl+PgDn` / `Ctrl+PgUp`, `Alt+→` / `Alt+←`) · `Alt+1`–`Alt+9` go to a tab · `Ctrl+T` new · `Ctrl+W` close · `Esc` back to the table list, leaving the tab open |
 | Data grid | `Enter` edit row · `c` edit cell · `i` insert · `y` copy row · `Del` delete · `/` filter · `s` sort · `x` CSV |
 | Connection form | `Tab` next field · `Ctrl+T` test · `Enter` on Connect · `Esc` cancel |
 | New table | `Tab` next cell · `Space` toggle PK / NN / UQ · `Enter` on Type picks a type · `Ins` or `Ctrl+N` add column · `Ctrl+D` remove column · `Ctrl+S` create |
@@ -151,14 +172,15 @@ Use a terminal with 256 colours and a font with box-drawing characters (Windows 
 - Rows in views, and in tables without a rowid or primary key, are read-only.
 - Grids show 200 rows per page; query results are capped at 10,000 rows.
 - The SQL console runs whatever you type, without confirmation.
-- Query history and the query being built last until you quit; save a design with `w` to keep it.
+- Tabs belong to the open database: opening another one closes them. Redis and MongoDB have no tabs.
+- Query history and open tabs last until you quit; save a design with `w` to keep it.
 - The query builder covers `SELECT` with joins; subqueries and unions need the SQL console.
 
 ## Layout
 
 ```
 src/main.cpp          command line and self-test
-src/app.cpp           screens
+src/app.cpp           screens and tabs
 src/tui.cpp           terminal layer (Linux and Windows)
 src/widgets.cpp       dialogs, row editor, data grid
 src/filebrowser.cpp   file browser
@@ -168,15 +190,16 @@ src/querybuilder.cpp  visual query builder
 src/tabledialog.cpp   one-screen table / column definition dialog
 src/theme.cpp         colour themes
 src/db.cpp            database interface and SQLite access
-src/odbc.cpp          ODBC access (dbman)
+src/odbc.cpp, odbcapi.cpp   ODBC access; unixODBC is loaded at run time (dbman)
 src/connect.cpp       connection dialog (dbman)
 src/odbctest.cpp      ODBC self-test (dbman)
 src/serverdb.cpp      PostgreSQL and MySQL catalog and SQL (dbman)
 src/pgdb.cpp, mydb.cpp, dynlib.cpp   the two client libraries, loaded at run time (dbman)
 src/net.cpp, redis.cpp, nosqlui.cpp  sockets, Redis client and browser (dbman)
 src/mongo.cpp, mongoui.cpp           MongoDB: BSON, JSON, wire protocol, SCRAM login, browser (dbman)
+third_party/sqlite    SQLite source (public domain)
 ```
 
 ## License
 
-Apache 2.
+Apache 2. SQLite is in the public domain.

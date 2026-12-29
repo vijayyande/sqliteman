@@ -56,13 +56,14 @@ bool bind(void* lib, F& fn, const char* name) {
 MyApi& api() {
     static MyApi a = [] {
         MyApi p;
-        p.lib = dynOpen({"libmariadb.dll", "libmysql.dll", "libmariadb.so.3", "libmysqlclient.so.21",
+        p.lib = dynOpen({"libmariadb.dll", "libmysql.dll", "libmariadb.so.3", "libmysqlclient.so.24",
+                         "libmysqlclient.so.23", "libmysqlclient.so.22", "libmysqlclient.so.21",
                          "libmysqlclient.so.20", "libmysqlclient.so", "libmariadb.so", "libmysqlclient.dylib"},
                         "DBMAN_LIBMYSQL");
         if (!p.lib) {
             p.failure = "The MySQL/MariaDB client library was not found.\n"
                         "Windows: put libmariadb.dll (or libmysql.dll) next to dbman.exe or on PATH.\n"
-                        "Linux: install it (apt install libmariadb3). Or set DBMAN_LIBMYSQL to its full path.";
+                        "Linux: install it (libmariadb3 on Ubuntu and Debian, mariadb-connector-c on AlmaLinux and Fedora). Or set DBMAN_LIBMYSQL to its full path.";
             return p;
         }
         const bool ok = bind(p.lib, p.init, "mysql_init") && bind(p.lib, p.realConnect, "mysql_real_connect") &&

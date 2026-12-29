@@ -1,0 +1,70 @@
+# Builds and self-tests on each distribution, then checks that the binaries
+# built on the oldest one (AlmaLinux 8, glibc 2.28) run on all the others.
+name: Linux
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - almalinux:8
+          - almalinux:9
+          - almalinux:10
+          - rockylinux/rockylinux:9
+          - fedora:latest
+          - ubuntu:20.04
+          - ubuntu:22.04
+          - ubuntu:24.04
+          - debian:12
+          - debian:13
+          - opensuse/leap:15.6
+          - opensuse/tumbleweed
+          - archlinux:latest
+          - alpine:latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and self-test
+        run: |
+          prepare=true
+          case "${{ matrix.image }}" in archlinux*) prepare="pacman -Syu --noconfirm" ;; esac
+          docker run --rm -v "$PWD:/src" -w /src "${{ matrix.image }}" \
+            sh -c "$prepare && sh build-linux.sh -y && test -x build-linux/sqliteman && test -x build-linux/dbman"
+      - if: matrix.image == 'almalinux:8'
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-x86_64
+          path: |
+            build-linux/sqliteman
+            build-linux/dbman
+
+  portable:
+    needs: build
+    # One distribution failing to build must not hide whether the portable binaries work.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [almalinux:9, almalinux:10, fedora:latest, ubuntu:20.04, ubuntu:24.04, debian:13, opensuse/leap:15.6, archlinux:latest]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-x86_64
+          path: bin
+      - name: Run the AlmaLinux 8 binaries with nothing installed
+        run: |
+          chmod +x bin/*
+          docker run --rm -v "$PWD/bin:/bin-test:ro" -w /tmp "${{ matrix.image }}" \
+            sh -c "/bin-test/sqliteman --self-test && /bin-test/dbman --self-test && /bin-test/dbman --self-test-odbc"
+      - name: The static sqliteman also runs on Alpine
+        run: docker run --rm -v "$PWD/bin:/bin-test:ro" -w /tmp alpine:latest /bin-test/sqliteman --self-test

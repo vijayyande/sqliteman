@@ -5,6 +5,7 @@
 #include <ws2tcpip.h>
 using SockHandle = SOCKET;
 static const SockHandle kBad = INVALID_SOCKET;
+static const int kSendFlags = 0;
 #else
 #include <arpa/inet.h>
 #include <netdb.h>
@@ -17,6 +18,7 @@ static const SockHandle kBad = INVALID_SOCKET;
 #include <netinet/tcp.h>
 using SockHandle = int;
 static const SockHandle kBad = -1;
+static const int kSendFlags = MSG_NOSIGNAL;  // a closed connection is an error, not a fatal SIGPIPE
 #endif
 
 namespace {
@@ -120,7 +122,7 @@ bool Socket::sendAll(const char* data, size_t size) {
     }
     size_t sent = 0;
     while (sent < size) {
-        const int n = ::send(static_cast<SockHandle>(fd_), data + sent, static_cast<int>(size - sent), 0);
+        const int n = ::send(static_cast<SockHandle>(fd_), data + sent, static_cast<int>(size - sent), kSendFlags);
         if (n <= 0) {
             return false;
         }

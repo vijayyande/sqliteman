@@ -553,10 +553,49 @@ void Tui::setCursor(int y, int x) {
 void Tui::titleBar(const std::string& title, const std::string& subtitle) {
     fill({0, 0, 1, cols_}, theme::Title);
     int x = 1;
+    if (!tabs_.empty()) {
+        const int n = static_cast<int>(tabs_.size());
+        std::vector<std::string> labels;
+        for (int i = 0; i < n; ++i) {
+            labels.push_back(" " + std::to_string(i + 1) + " " + clip(tabs_[static_cast<size_t>(i)], 20) + " ");
+        }
+        // Leave out tabs on the left until the active one fits.
+        const int room = cols_ - 4;
+        int first = 0;
+        int used = 0;
+        for (int i = 0; i <= activeTab_; ++i) {
+            used += width(labels[static_cast<size_t>(i)]) + 1;
+        }
+        while (first < activeTab_ && used > room) {
+            used -= width(labels[static_cast<size_t>(first++)]) + 1;
+        }
+        if (first > 0) {
+            text(0, 0, "◀", theme::Title);
+        }
+        int i = first;
+        for (; i < n; ++i) {
+            const std::string& label = labels[static_cast<size_t>(i)];
+            if (i > first && x + width(label) > cols_ - 2) {
+                break;
+            }
+            x += text(0, x, label, i == activeTab_ ? theme::CellSel : theme::Title) + 1;
+        }
+        if (i < n) {
+            text(0, cols_ - 1, "▶", theme::Title);
+        } else if (cols_ - x > 12) {
+            text(0, x + 2, subtitle, theme::TitleSub, cols_ - x - 3);
+        }
+        return;
+    }
     x += text(0, x, "◆ " + title, theme::Title);
     if (!subtitle.empty()) {
         text(0, x + 2, subtitle, theme::TitleSub);
     }
+}
+
+void Tui::setTabs(std::vector<std::string> names, int active) {
+    tabs_ = std::move(names);
+    activeTab_ = std::clamp(active, 0, std::max(0, static_cast<int>(tabs_.size()) - 1));
 }
 
 void Tui::statusBar(const std::string& hints, const std::string& right) {
@@ -620,12 +659,23 @@ KeyEvent Tui::readKey() {
         if (!nextByte(n, 40)) {
             return ev;
         }
+        if (n >= '1' && n <= '9') {
+            ev.key = Key::TabNumber;
+            ev.text = std::string(1, static_cast<char>(n));
+            return ev;
+        }
         if (n != '[' && n != 'O') {
             return ev;
         }
         std::string params;
         unsigned char m = 0;
         while (nextByte(m, 40)) {
+            if (n == '[' && m == '[' && params.empty()) {
+                // The Linux text console sends ESC [ [ A to E for F1 to F5.
+                static const Key keys[] = {Key::F1, Key::F2, Key::F3, Key::F4, Key::F5};
+                ev.key = nextByte(m, 40) && m >= 'A' && m <= 'E' ? keys[m - 'A'] : Key::None;
+                return ev;
+            }
             if (m >= 0x40 && m <= 0x7E) {
                 break;
             }
@@ -633,6 +683,17 @@ KeyEvent Tui::readKey() {
             m = 0;
         }
         const int num = std::atoi(params.c_str());
+        // "number;modifier": 3 is Alt and 5 is Ctrl.
+        const size_t semicolon = params.find(';');
+        const int modifier = semicolon == std::string::npos ? 0 : std::atoi(params.c_str() + semicolon + 1);
+        if ((m == '~' && num == 5 && modifier == 5) || (m == 'D' && modifier == 3)) {
+            ev.key = Key::PrevTab;
+            return ev;
+        }
+        if ((m == '~' && num == 6 && modifier == 5) || (m == 'C' && modifier == 3)) {
+            ev.key = Key::NextTab;
+            return ev;
+        }
         switch (m) {
         case 'A': ev.key = Key::Up; break;
         case 'B': ev.key = Key::Down; break;
@@ -660,6 +721,8 @@ KeyEvent Tui::readKey() {
             case 13: ev.key = Key::F3; break;
             case 14: ev.key = Key::F4; break;
             case 15: ev.key = Key::F5; break;
+            case 17: ev.key = Key::PrevTab; break;
+            case 18: ev.key = Key::NextTab; break;
             default: ev.key = Key::None; break;
             }
             break;

@@ -153,16 +153,20 @@ std::string ServerDb::table(const std::string& name) const {
 
 std::vector<DbObject> ServerDb::listObjects(std::string& error) const {
     std::vector<DbObject> out;
+    const std::string pgTables =
+        "SELECT table_schema, table_name, table_type FROM information_schema.tables "
+        "WHERE table_schema NOT IN ('information_schema', 'pg_catalog', 'crdb_internal') AND table_schema NOT LIKE 'pg\\_%' ";
     const std::string sql =
         kind_ == Kind::Postgres
-            ? "SELECT table_schema, table_name, table_type FROM information_schema.tables "
-              "WHERE table_schema NOT IN ('information_schema', 'pg_catalog') AND table_schema NOT LIKE 'pg\\_%' "
-              "UNION ALL SELECT schemaname, matviewname, 'VIEW' FROM pg_matviews "
-              "WHERE schemaname NOT IN ('information_schema', 'pg_catalog') ORDER BY 1, 2"
+            ? pgTables + "UNION ALL SELECT schemaname, matviewname, 'VIEW' FROM pg_matviews "
+                         "WHERE schemaname NOT IN ('information_schema', 'pg_catalog') ORDER BY 1, 2"
             : "SELECT table_schema, table_name, table_type FROM information_schema.tables "
               "WHERE table_schema = DATABASE() OR (DATABASE() IS NULL AND table_schema NOT IN "
               "('mysql', 'sys', 'performance_schema', 'information_schema')) ORDER BY 1, 2";
-    const QueryResult r = run(sql, {}, 0, 0);
+    QueryResult r = run(sql, {}, 0, 0);
+    if (!r.ok && kind_ == Kind::Postgres) {
+        r = run(pgTables + "ORDER BY 1, 2", {}, 0, 0);  // Amazon Redshift has no pg_matviews
+    }
     if (!r.ok) {
         error = r.error;
         return out;

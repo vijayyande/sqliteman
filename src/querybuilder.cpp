@@ -186,15 +186,7 @@ void addTable(Tui& t, Db& db, Query& q) {
     }
 }
 
-struct View {
-    int pane = kCanvas;
-    int table = 0;
-    std::vector<int> column;  // cursor per table
-    int firstTable = 0;
-    int item = 0;  // fields first, then filters
-    int fieldScroll = 0;
-    int filterScroll = 0;
-};
+using View = QueryBuilderView;
 
 void drawCanvas(Tui& t, const Query& q, View& v, const Rect& r) {
     const bool focused = v.pane == kCanvas;
@@ -514,27 +506,39 @@ bool openSavedQuery(Tui& t, const Db& db, Query& q) {
     }
 }
 
-std::optional<std::string> runQueryBuilder(Tui& t, Db& db, Query& q) {
-    View v;
+std::optional<std::string> runQueryBuilder(Tui& t, Db& db, QueryBuilderState& state,
+                                           const std::function<bool(const KeyEvent&)>& leave) {
+    Query& q = state.query;
+    View& v = state.view;
+    std::vector<std::string>& undo = state.undo;
+    std::vector<std::string>& redo = state.redo;
     Grid grid;
     std::string lastSql;
     std::vector<Value> lastBinds;
     QueryResult preview;
-    std::vector<std::string> undo;
-    std::vector<std::string> redo;
 
     // Tables may have been changed or dropped since the query was built.
     for (const auto& tb : q.tables) {
         std::string err;
         const std::vector<ColumnInfo> cols = db.tableInfo(tb.name, err);
         if (columnNames(cols) != columnNames(tb.columns)) {
-            q = Query{};
+            // Keep the query when it still fits the changed tables.
+            Query updated;
+            if (Query::deserialize(q.serialize(), updated, db, err)) {
+                q = std::move(updated);
+            } else {
+                messageBox(t, "Query cleared", "Its tables changed: " + err, true);
+                q = Query{};
+            }
+            v = View{};
+            v.column.assign(q.tables.size(), 0);
             break;
         }
     }
-    if (q.tables.empty()) {
+    if (!state.started && q.tables.empty()) {
         addTable(t, db, q);
     }
+    state.started = true;
 
     while (true) {
         std::vector<Value> binds;
@@ -578,7 +582,7 @@ std::optional<std::string> runQueryBuilder(Tui& t, Db& db, Query& q) {
             t.text(res.y + 1, res.x + 2, preview.error, theme::Error, res.w - 4);
         }
 
-        const char* hints = "Tab:pane|a:add table|F5:run|e:to console|z:undo|w:save|o:open|F1:help|Esc:back";
+        const char* hints = "Tab:pane|a:add table|F5:run|e:to console|z:undo|w:save|o:open|F1:help|F6 F7:tabs|Esc:back";
         if (v.pane == kCanvas) {
             hints = "Space:show|f:filter|s:sort|g:aggregate|n:name|*:all|j:join|a:add table|z:undo|w:save|o:open|F1:help";
         } else if (v.pane == kDesign) {
@@ -597,6 +601,9 @@ std::optional<std::string> runQueryBuilder(Tui& t, Db& db, Query& q) {
         bool history = false;  // set by undo and redo themselves
 
         // ---- keys that work in every pane
+        if (leave(k)) {
+            return std::nullopt;
+        }
         if (k.key == Key::Esc || k.isCtrl('c')) {
             return std::nullopt;
         }

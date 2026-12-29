@@ -90,8 +90,9 @@ bool App::openPath(const std::string& path) {
 // previous database stays usable.
 bool App::adopt(std::unique_ptr<Db> db, const std::string& recentEntry) {
     db_ = std::move(db);
-    query_ = Query{};
-    console_.clear();
+    tabs_.clear();
+    active_ = sqlCount_ = buildCount_ = 0;
+    listSel_ = listScroll_ = 0;
     if (recentEntry.empty()) {
         return true;
     }
@@ -348,7 +349,135 @@ bool App::home() {
     }
 }
 
+// ---- tabs -------------------------------------------------------------------
+
+void App::showTabs() {
+    std::vector<std::string> names = {"Tables"};
+    for (const auto& tab : tabs_) {
+        names.push_back(tab->title);
+    }
+    tui_.setTabs(std::move(names), active_);
+}
+
+void App::openTable(const std::string& table) {
+    for (size_t i = 0; i < tabs_.size(); ++i) {
+        if (tabs_[i]->kind == AppTab::Kind::Table && tabs_[i]->title == table) {
+            active_ = static_cast<int>(i) + 1;
+            return;
+        }
+    }
+    auto tab = std::make_unique<AppTab>();
+    tab->title = table;
+    tabs_.push_back(std::move(tab));
+    active_ = static_cast<int>(tabs_.size());
+}
+
+void App::openSql(const std::string& text) {
+    auto tab = std::make_unique<AppTab>();
+    tab->kind = AppTab::Kind::Sql;
+    tab->title = "SQL " + std::to_string(++sqlCount_);
+    tab->editor.multiline = true;
+    tab->editor.set(text);
+    tab->historyPos = history_.size();
+    tabs_.push_back(std::move(tab));
+    active_ = static_cast<int>(tabs_.size());
+}
+
+void App::openBuilder() {
+    auto tab = std::make_unique<AppTab>();
+    tab->kind = AppTab::Kind::Builder;
+    tab->title = "Query " + std::to_string(++buildCount_);
+    tabs_.push_back(std::move(tab));
+    active_ = static_cast<int>(tabs_.size());
+}
+
+bool App::showLast(AppTab::Kind kind) {
+    for (size_t i = tabs_.size(); i > 0; --i) {
+        if (tabs_[i - 1]->kind == kind) {
+            active_ = static_cast<int>(i);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool App::newTabMenu() {
+    std::string err;
+    std::vector<std::string> items = {"SQL console", "Query builder"};
+    for (const auto& o : db_->listObjects(err)) {
+        items.push_back(o.name);
+    }
+    const int pick = popupMenu(tui_, "New tab", items);
+    if (pick < 0) {
+        return false;
+    }
+    if (pick == 0) {
+        openSql({});
+    } else if (pick == 1) {
+        openBuilder();
+    } else {
+        openTable(items[static_cast<size_t>(pick)]);
+    }
+    return true;
+}
+
+bool App::closeTab() {
+    if (active_ == 0) {
+        return false;
+    }
+    const AppTab& tab = *tabs_[static_cast<size_t>(active_ - 1)];
+    const bool work = (tab.kind == AppTab::Kind::Sql && tab.editor.text.find_first_not_of(" \t\r\n") != std::string::npos) ||
+                      (tab.kind == AppTab::Kind::Builder && !tab.builder.query.tables.empty());
+    if (work && !confirmBox(tui_, "Close tab", "Close " + tab.title + " and discard its query?", true)) {
+        return false;
+    }
+    tabs_.erase(tabs_.begin() + (active_ - 1));
+    active_ = std::min(active_, static_cast<int>(tabs_.size()));
+    return true;
+}
+
+bool App::tabKey(const KeyEvent& k) {
+    const int count = static_cast<int>(tabs_.size()) + 1;
+    int target = active_;
+    if (k.key == Key::NextTab) {
+        target = (active_ + 1) % count;
+    } else if (k.key == Key::PrevTab) {
+        target = (active_ + count - 1) % count;
+    } else if (k.key == Key::TabNumber) {
+        const int n = k.text[0] - '1';
+        target = n < count ? n : active_;
+    } else if (k.isCtrl('t')) {
+        return newTabMenu();
+    } else if (k.isCtrl('w')) {
+        return closeTab();
+    }
+    if (target == active_) {
+        return false;
+    }
+    active_ = target;
+    return true;
+}
+
 void App::workspace() {
+    while (true) {
+        showTabs();
+        if (active_ == 0) {
+            if (!objectList()) {
+                tui_.setTabs({}, 0);
+                return;
+            }
+            continue;
+        }
+        AppTab& tab = *tabs_[static_cast<size_t>(active_ - 1)];
+        switch (tab.kind) {
+        case AppTab::Kind::Table: browseRows(tab); break;
+        case AppTab::Kind::Sql: sqlConsole(tab); break;
+        case AppTab::Kind::Builder: queryBuilder(tab); break;
+        }
+    }
+}
+
+bool App::objectList() {
     struct Info {
         std::vector<ColumnInfo> columns;
         QueryResult sample;
@@ -358,8 +487,8 @@ void App::workspace() {
     Info info;
     std::string shownName;
     std::string error;
-    int sel = 0;
-    int scroll = 0;
+    int& sel = listSel_;
+    int& scroll = listScroll_;
     bool stale = true;
 
     while (true) {
@@ -451,12 +580,15 @@ void App::workspace() {
                 tui_.text(data.y + 1, data.x + 2, info.sample.error, theme::Error, data.w - 4);
             }
         }
-        tui_.statusBar("Enter:data|v:query builder|::SQL|n:new table|s:structure|F2:rename|Del:drop|o:open|t:theme|Esc:home");
+        tui_.statusBar("Enter:data|v:query builder|::SQL|F6 F7:tabs|n:new table|s:structure|F2:rename|Del:drop|o:open|t:theme|Esc:home");
         tui_.flush();
 
         const KeyEvent k = tui_.readKey();
+        if (tabKey(k)) {
+            return true;
+        }
         if (k.key == Key::Esc || k.isCtrl('c')) {
-            return;
+            return false;
         }
         if (k.key == Key::Up) {
             --sel;
@@ -471,24 +603,30 @@ void App::workspace() {
         } else if (k.key == Key::PageDown) {
             sel += view;
         } else if (k.key == Key::Enter && n) {
-            browseRows(name);
-            stale = true;
+            openTable(name);
+            return true;
         } else if (k.is('v') || k.is('q')) {
-            queryBuilder();
-            stale = true;
+            // Back to the last builder or console when there is one; Ctrl+T always opens another.
+            if (!showLast(AppTab::Kind::Builder)) {
+                openBuilder();
+            }
+            return true;
         } else if (k.is('t')) {
             chooseTheme(tui_);
         } else if (k.is(':')) {
-            sqlConsole(console_);
-            stale = true;
+            if (!showLast(AppTab::Kind::Sql)) {
+                openSql({});
+            }
+            return true;
         } else if (k.is('n')) {
             createTableWizard();
             stale = true;
         } else if (k.is('o')) {
+            tui_.setTabs({}, 0);  // the file browser has its own title
             if (chooseDatabase()) {
-                sel = scroll = 0;
                 stale = true;
             }
+            showTabs();
         } else if (k.is('s') && n) {
             if (isView) {
                 messageBox(tui_, name, db_->createSql(name));
@@ -499,16 +637,33 @@ void App::workspace() {
         } else if (k.key == Key::F2 && n && !isView) {
             const auto neu = inputBox(tui_, "Rename table", "New name:", name);
             std::string err;
-            if (neu && !neu->empty() && *neu != name && !db_->renameTable(name, *neu, err)) {
-                messageBox(tui_, "Rename failed", err, true);
+            if (neu && !neu->empty() && *neu != name) {
+                if (db_->renameTable(name, *neu, err)) {
+                    for (auto& tab : tabs_) {
+                        if (tab->kind == AppTab::Kind::Table && tab->title == name) {
+                            tab->title = *neu;
+                        }
+                    }
+                    showTabs();
+                } else {
+                    messageBox(tui_, "Rename failed", err, true);
+                }
             }
             stale = true;
         } else if (k.key == Key::Delete && n && !isView) {
             std::string err;
             if (confirmBox(tui_, "Drop table",
-                           "Permanently delete table '" + name + "' and all of its rows?", true) &&
-                !db_->dropTable(name, err)) {
-                messageBox(tui_, "Drop failed", err, true);
+                           "Permanently delete table '" + name + "' and all of its rows?", true)) {
+                if (db_->dropTable(name, err)) {
+                    tabs_.erase(std::remove_if(tabs_.begin(), tabs_.end(),
+                                               [&](const std::unique_ptr<AppTab>& tab) {
+                                                   return tab->kind == AppTab::Kind::Table && tab->title == name;
+                                               }),
+                                tabs_.end());
+                    showTabs();
+                } else {
+                    messageBox(tui_, "Drop failed", err, true);
+                }
             }
             stale = true;
         }
@@ -607,15 +762,16 @@ void App::rowEditor(const std::string& table, const std::vector<std::string>& ke
     rowDialog(tui_, (inserting ? "New row in " : "Edit row in ") + table, fields, inserting, save);
 }
 
-void App::browseRows(const std::string& table) {
-    Grid grid;
-    int offset = 0;
-    int sortCol = -1;
-    bool sortDesc = false;
-    std::string filterColumn;
-    std::string filterOp = "contains";
-    std::string filterValue;
-    std::string filterValue2;
+void App::browseRows(AppTab& tab) {
+    const std::string table = tab.title;
+    Grid& grid = tab.grid;
+    int& offset = tab.offset;
+    int& sortCol = tab.sortCol;
+    bool& sortDesc = tab.sortDesc;
+    std::string& filterColumn = tab.filterColumn;
+    std::string& filterOp = tab.filterOp;
+    std::string& filterValue = tab.filterValue;
+    std::string& filterValue2 = tab.filterValue2;
     std::vector<std::string> keys;
     std::vector<std::string> names;  // key columns, then table columns
     std::vector<ColumnInfo> cols;
@@ -658,6 +814,7 @@ void App::browseRows(const std::string& table) {
             keys = db_->keyColumns(table);
             if (cols.empty()) {
                 messageBox(tui_, table, error.empty() ? "The table no longer exists." : error, true);
+                closeTab();
                 return;
             }
             whereSql.clear();
@@ -722,12 +879,16 @@ void App::browseRows(const std::string& table) {
         }
         const std::string range =
             nRows ? std::to_string(offset + 1) + "-" + std::to_string(offset + nRows) : std::string("0");
-        tui_.statusBar("Enter:edit row|c:edit cell|i:insert|y:copy|Del:delete|/:filter|s:sort|x:CSV|Esc:back",
+        tui_.statusBar("Enter:edit row|c:edit cell|i:insert|y:copy|Del:delete|/:filter|s:sort|x:CSV|F6 F7:tabs|Ctrl+W:close|Esc:tables",
                        range + " of " + (total < 0 ? std::string("?") : std::to_string(total)));
         tui_.flush();
 
         const KeyEvent k = tui_.readKey();
+        if (tabKey(k)) {
+            return;
+        }
         if (k.key == Key::Esc || k.isCtrl('c')) {
+            active_ = 0;  // the tab stays open
             return;
         }
         const bool hasRow = nRows > 0 && grid.row >= 0 && grid.row < nRows;
@@ -919,23 +1080,24 @@ void App::editStructure(const std::string& table) {
     }
 }
 
-void App::queryBuilder() {
-    const auto sql = runQueryBuilder(tui_, *db_, query_);
+void App::queryBuilder(AppTab& tab) {
+    bool left = false;
+    const auto sql = runQueryBuilder(tui_, *db_, tab.builder, [&](const KeyEvent& k) { return left = tabKey(k); });
     if (sql) {
-        sqlConsole(*sql);
+        openSql(*sql);
+    } else if (!left) {
+        active_ = 0;
     }
 }
 
-void App::sqlConsole(const std::string& initial) {
-    TextBuffer editor;
-    editor.multiline = true;
-    editor.set(initial);
-    Grid grid;
-    QueryResult result;
-    std::string status = "Write SQL above and press F5.";
-    bool failed = false;
-    bool inResults = false;
-    size_t historyPos = history_.size();
+void App::sqlConsole(AppTab& tab) {
+    TextBuffer& editor = tab.editor;
+    Grid& grid = tab.grid;
+    QueryResult& result = tab.result;
+    std::string& status = tab.status;
+    bool& failed = tab.failed;
+    bool& inResults = tab.inResults;
+    size_t& historyPos = tab.historyPos;
 
     while (true) {
         tui_.begin();
@@ -951,12 +1113,15 @@ void App::sqlConsole(const std::string& initial) {
         if (result.ok && !result.columns.empty()) {
             grid.draw(tui_, {bottom.y + 2, 1, bottom.h - 3, bottom.w - 2}, result.columns, result.rows, inResults);
         }
-        tui_.statusBar("F5:run (or Ctrl+R)|Tab:switch|Ctrl+P Ctrl+N:history|Ctrl+O:CSV|Esc:back");
+        tui_.statusBar("F5:run (or Ctrl+R)|Tab:switch|Ctrl+P Ctrl+N:history|Ctrl+O:CSV|F6 F7:tabs|Ctrl+T:new|Ctrl+W:close|Esc:tables");
         tui_.flush();
 
         const KeyEvent k = tui_.readKey();
+        if (tabKey(k)) {
+            return;
+        }
         if (k.key == Key::Esc || k.isCtrl('c')) {
-            console_ = editor.text;
+            active_ = 0;  // the tab stays open
             return;
         }
         if (k.key == Key::F5 || k.isCtrl('r')) {

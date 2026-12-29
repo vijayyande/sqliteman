@@ -59,7 +59,7 @@ public:
     static std::vector<std::string> splitStatements(const std::string& script);
 
 private:
-    enum class Dialect { Generic, Postgres, MySql, SqlServer, Oracle, Db2, Access };
+    enum class Dialect { Generic, Postgres, MySql, SqlServer, Oracle, Db2, Access, Firebird };
 
     struct Source {
         std::string schema;

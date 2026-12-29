@@ -57,17 +57,11 @@ if ($missing.Count) {
     }
 }
 
-# SQLite's source is not available through winget, so it is asked for.
-function Test-Sqlite([string]$dir) {
-    return $dir -and (Test-Path (Join-Path $dir 'sqlite3.c')) -and (Test-Path (Join-Path $dir 'sqlite3.h'))
-}
-if (-not (Test-Sqlite $SqliteDir)) {
-    Write-Host 'SQLite source is needed: download "sqlite-amalgamation-*.zip" from https://sqlite.org/download.html and unzip it.'
-    try { $SqliteDir = (Read-Host 'Folder that holds sqlite3.c (Enter to stop)').Trim('" ') } catch { $SqliteDir = '' }
-    if (-not (Test-Sqlite $SqliteDir)) {
-        Write-Host 'sqlite3.c and sqlite3.h were not found there. Run again with -SqliteDir <folder>.'
-        exit 1
-    }
+# SQLite is bundled in third_party/sqlite; -SqliteDir builds with another copy.
+if (-not $SqliteDir) { $SqliteDir = Join-Path $root 'third_party\sqlite' }
+if (-not (Test-Path (Join-Path $SqliteDir 'sqlite3.c')) -or -not (Test-Path (Join-Path $SqliteDir 'sqlite3.h'))) {
+    Write-Host "sqlite3.c and sqlite3.h were not found in $SqliteDir."
+    exit 1
 }
 $SqliteDir = (Resolve-Path $SqliteDir).Path -replace '\\', '/'
 

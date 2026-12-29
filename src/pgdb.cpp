@@ -49,7 +49,7 @@ PgApi& api() {
         if (!p.lib) {
             p.error = "The PostgreSQL client library (libpq) was not found.\n"
                       "Windows: put libpq.dll (with its libssl/libcrypto/libintl/libiconv) next to dbman.exe or on PATH.\n"
-                      "Linux: install it (apt install libpq5). Or set DBMAN_LIBPQ to its full path.";
+                      "Linux: install it (libpq5 on Ubuntu and Debian, libpq on AlmaLinux and Fedora). Or set DBMAN_LIBPQ to its full path.";
             return p;
         }
         const bool ok = bind(p.lib, p.connect, "PQconnectdb") && bind(p.lib, p.status, "PQstatus") &&

@@ -7,6 +7,9 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
+#include <filesystem>
+#include <iterator>
 
 namespace {
 
@@ -97,7 +100,7 @@ std::string braced(const std::string& value) {
 
 bool fileBased(const std::string& driver, std::string& key) {
     const std::string d = lower(driver);
-    if (d.find("sqlite") != std::string::npos) {
+    if (d.find("sqlite") != std::string::npos || d.find("duckdb") != std::string::npos) {
         key = "Database";
         return true;
     }
@@ -192,8 +195,11 @@ bool parseNative(const std::string& spec, bool& pg, NativeTarget& t) {
 
 // One screen for host, port, database, user and password, with a Test button. `focusPassword` is for a saved
 // connection, whose password is not stored.
-std::unique_ptr<Db> nativeForm(Tui& t, bool pg, NativeTarget target, std::string& saved, bool focusPassword) {
-    const std::string title = pg ? "PostgreSQL" : "MySQL / MariaDB";
+std::unique_ptr<Db> nativeForm(Tui& t, bool pg, NativeTarget target, std::string& saved, bool focusPassword,
+                               std::string title = {}) {
+    if (title.empty()) {
+        title = pg ? "PostgreSQL" : "MySQL / MariaDB";
+    }
     std::vector<ConnField> fields = {
         {"Server host", target.host.empty() ? "localhost" : target.host, false, "Name or address of the server"},
         {"Port", target.port.empty() ? (pg ? "5432" : "3306") : target.port, false, "Empty for the default"},
@@ -249,12 +255,19 @@ bool testOdbc(const std::string& conn, std::string& message) {
 }
 
 // The details of a driver on one screen, with a Test button.
-std::unique_ptr<Db> driverForm(Tui& t, const std::string& driver, std::string& saved) {
+// `driver` is a registered name or the path of a driver library; `title` names the database when the driver does not.
+std::unique_ptr<Db> driverForm(Tui& t, const std::string& driver, std::string& saved, std::string title = {}) {
+    if (title.empty()) {
+        title = driver;
+    }
     std::string fileKey;
-    const bool file = fileBased(driver, fileKey);
-    const std::string d = lower(driver);
+    const bool file = fileBased(title + " " + driver, fileKey);
+    const std::string d = lower(title + " " + driver);
+    const bool freeTds = d.find("freetds") != std::string::npos || d.find("tdsodbc") != std::string::npos;
+    const bool firebird = d.find("firebird") != std::string::npos;
+    const bool db2 = d.find("db2") != std::string::npos;
     const bool oracle = d.find("oracle") != std::string::npos;
-    const bool sqlServer = d.find("sql server") != std::string::npos;
+    const bool sqlServer = freeTds || d.find("sql server") != std::string::npos;
     std::string defaultPort;
     if (d.find("postgres") != std::string::npos) {
         defaultPort = "5432";
@@ -264,8 +277,14 @@ std::unique_ptr<Db> driverForm(Tui& t, const std::string& driver, std::string& s
         defaultPort = "1433";
     } else if (oracle) {
         defaultPort = "1521";
-    } else if (d.find("db2") != std::string::npos) {
+    } else if (db2) {
         defaultPort = "50000";
+    } else if (firebird) {
+        defaultPort = "3050";
+    } else if (d.find("clickhouse") != std::string::npos) {
+        defaultPort = "8123";
+    } else if (d.find("snowflake") != std::string::npos) {
+        defaultPort = "443";
     }
     std::vector<ConnField> fields;
     if (file) {
@@ -273,9 +292,14 @@ std::unique_ptr<Db> driverForm(Tui& t, const std::string& driver, std::string& s
     } else {
         fields = {{oracle ? "Host (or TNS name)" : "Server host", "localhost", false, ""},
                   {"Port", defaultPort, false, "Empty for the default"},
-                  {oracle ? "Service name" : "Database", "", false, "Empty for the default"},
+                  {oracle ? "Service name" : firebird ? "Database file or alias" : "Database", "", false,
+                   firebird ? "The path on the server, or an alias" : "Empty for the default"},
                   {"User name", "", false, "Empty for a trusted / integrated login"},
                   {"Password", "", true, "Never saved"}};
+        if (sqlServer && !freeTds) {
+            fields.push_back({"Trust certificate", "no", false,
+                              "yes accepts any server certificate, such as a self-signed one. Only for servers you trust"});
+        }
     }
     auto build = [&](const std::vector<ConnField>& f) {
         std::string conn = "Driver={" + driver + "};";
@@ -288,10 +312,22 @@ std::unique_ptr<Db> driverForm(Tui& t, const std::string& driver, std::string& s
         const std::string& user = f[3].value;
         if (oracle) {
             conn += "DBQ=" + braced(host + (port.empty() ? "" : ":" + port) + (database.empty() ? "" : "/" + database)) + ";";
+        } else if (firebird) {
+            conn += "DBNAME=" + braced(host + (port.empty() ? "" : "/" + port) + ":" + database) + ";CHARSET=UTF8;";
+        } else if (db2) {
+            conn += "Hostname=" + braced(host) + ";" + (port.empty() ? "" : "Port=" + port + ";") + "Protocol=TCPIP;" +
+                    (database.empty() ? "" : "Database=" + braced(database) + ";");
+        } else if (freeTds) {
+            conn += "Server=" + braced(host) + ";" + (port.empty() ? "" : "Port=" + port + ";") + "TDS_Version=7.4;ClientCharset=UTF-8;" +
+                    (database.empty() ? "" : "Database=" + braced(database) + ";");
         } else if (sqlServer) {
             conn += "Server=" + braced(host + (port.empty() ? "" : "," + port)) + ";";
             if (!database.empty()) {
                 conn += "Database=" + braced(database) + ";";
+            }
+            const std::string trust = lower(f[5].value);
+            if (trust == "yes" || trust == "y") {
+                conn += "TrustServerCertificate=yes;";
             }
         } else {
             conn += "Server=" + braced(host) + ";";
@@ -303,13 +339,13 @@ std::unique_ptr<Db> driverForm(Tui& t, const std::string& driver, std::string& s
             }
         }
         if (user.empty()) {
-            return sqlServer ? conn + "Trusted_Connection=Yes;" : conn;
+            return sqlServer && !freeTds ? conn + "Trusted_Connection=Yes;" : conn;
         }
         conn += "UID=" + braced(user) + ";";
         return f[4].value.empty() ? conn : conn + "PWD=" + braced(f[4].value) + ";";
     };
     const ConnTest test = [&](const std::vector<ConnField>& f, std::string& message) { return testOdbc(build(f), message); };
-    while (connectionForm(t, driver, fields, test)) {
+    while (connectionForm(t, title, fields, test)) {
         const std::string conn = build(fields);
         auto db = std::make_unique<OdbcDatabase>();
         std::string err;
@@ -438,7 +474,9 @@ std::string specFromUrl(const std::string& url) {
         const char* port;
     };
     static const Scheme schemes[] = {{"postgresql://", true, "5432"}, {"postgres://", true, "5432"},
-                                     {"mysql://", false, "3306"},     {"mariadb://", false, "3306"}};
+                                     {"mysql://", false, "3306"},     {"mariadb://", false, "3306"},
+                                     {"cockroachdb://", true, "26257"}, {"yugabytedb://", true, "5433"},
+                                     {"redshift://", true, "5439"},   {"tidb://", false, "4000"}};
     for (const auto& sc : schemes) {
         const std::string prefix = sc.prefix;
         if (url.rfind(prefix, 0) != 0) {
@@ -468,10 +506,108 @@ std::string specFromUrl(const std::string& url) {
     return {};
 }
 
+namespace {
+
+// Databases that speak the PostgreSQL or MySQL protocol, so the built-in drivers reach them.
+struct NativeServer {
+    const char* name;
+    bool pg;
+    const char* port;
+    const char* user;
+    const char* database;
+};
+const NativeServer kNativeServers[] = {
+    {"PostgreSQL", true, "5432", "postgres", ""},
+    {"MySQL / MariaDB", false, "3306", "root", ""},
+    {"CockroachDB", true, "26257", "root", "defaultdb"},
+    {"YugabyteDB", true, "5433", "yugabyte", "yugabyte"},
+    {"Amazon Redshift", true, "5439", "awsuser", "dev"},
+    {"TiDB", false, "4000", "root", ""},
+    {"SingleStore", false, "3306", "root", ""},
+};
+
+// Databases reached through their own ODBC driver.
+struct OdbcServer {
+    const char* name;
+    std::vector<std::string> words;      // any of these in a registered driver's name
+    std::vector<std::string> libraries;  // looked for on Linux when no driver is registered
+    const char* install;
+};
+const std::vector<OdbcServer>& odbcServers() {
+    static const std::vector<OdbcServer> list = {
+        {"SQL Server / Azure SQL", {"sql server", "freetds"}, {"libtdsodbc.so", "libtdsodbc.so.0"},
+         "Install Microsoft's \"ODBC Driver 18 for SQL Server\", or FreeTDS (tdsodbc on Ubuntu and Debian, "
+         "freetds from EPEL on AlmaLinux)."},
+        {"Oracle", {"oracle"}, {}, "Install Oracle Instant Client with its ODBC package, then run its odbc_update_ini.sh (Linux) "
+                                   "or odbc_install.exe (Windows)."},
+        {"IBM Db2", {"db2"}, {}, "Install the IBM Data Server Driver for ODBC and CLI and register it."},
+        {"Firebird", {"firebird"}, {"libOdbcFb.so"}, "Install the Firebird ODBC driver from firebirdsql.org."},
+        {"Snowflake", {"snowflake"}, {}, "Install the Snowflake ODBC driver from snowflake.com."},
+        {"ClickHouse", {"clickhouse"}, {"libclickhouseodbcw.so"}, "Install clickhouse-odbc from its GitHub releases."},
+        {"DuckDB (file)", {"duckdb"}, {"libduckdb_odbc.so"}, "Install the DuckDB ODBC driver from duckdb.org."},
+    };
+    return list;
+}
+
+// The best registered driver for `server`, else the path of an unregistered library, else empty.
+std::string findDriver(const OdbcServer& server, const std::vector<OdbcSource>& drivers) {
+    std::string found;
+    int best = -1;
+    for (const auto& d : drivers) {
+        const std::string name = lower(d.name);
+        for (const auto& word : server.words) {
+            if (name.find(word) == std::string::npos) {
+                continue;
+            }
+            // Windows always has an outdated "SQL Server"; a versioned "ODBC Driver NN" is better, the newest best.
+            const size_t digits = name.find("odbc driver ");
+            const int score = digits == std::string::npos ? 0 : std::atoi(name.c_str() + digits + 12);
+            if (score > best) {
+                best = score;
+                found = d.name;
+            }
+        }
+    }
+#ifndef _WIN32
+    if (found.empty()) {
+        static const char* const folders[] = {
+            "/usr/lib64", "/usr/lib/x86_64-linux-gnu/odbc", "/usr/lib/aarch64-linux-gnu/odbc", "/usr/lib/x86_64-linux-gnu",
+            "/usr/lib/aarch64-linux-gnu", "/usr/lib", "/usr/lib/odbc", "/usr/local/lib64", "/usr/local/lib"};
+        for (const auto& library : server.libraries) {
+            for (const char* folder : folders) {
+                const std::string path = std::string(folder) + "/" + library;
+                std::error_code ec;
+                if (std::filesystem::exists(path, ec)) {
+                    return path;
+                }
+            }
+        }
+    }
+#endif
+    return found;
+}
+
+std::string padded(const std::string& name) {
+    return name + std::string(name.size() < 26 ? 26 - name.size() : 1, ' ');
+}
+
+}  // namespace
+
 std::unique_ptr<Db> connectDialog(Tui& t, std::string& saved) {
     const std::vector<OdbcSource> sources = OdbcDatabase::dataSources();
     const std::vector<OdbcSource> drivers = OdbcDatabase::drivers();
-    std::vector<std::string> items = {"PostgreSQL            (built in)", "MySQL / MariaDB      (built in)"};
+    std::vector<std::string> items;
+    for (const auto& n : kNativeServers) {
+        items.push_back(padded(n.name) + "built in");
+    }
+    const std::vector<OdbcServer>& servers = odbcServers();
+    std::vector<std::string> found;
+    for (const auto& s : servers) {
+        found.push_back(findDriver(s, drivers));
+        items.push_back(padded(s.name) + (found.back().empty() ? "driver not installed" : found.back()));
+    }
+    const size_t natives = std::size(kNativeServers);
+    const size_t known = natives + servers.size();
     for (const auto& s : sources) {
         items.push_back("ODBC data source   " + s.name + (s.description.empty() ? "" : "  (" + s.description + ")"));
     }
@@ -487,12 +623,26 @@ std::unique_ptr<Db> connectDialog(Tui& t, std::string& saved) {
         }
         const size_t pick = static_cast<size_t>(selected);
         std::unique_ptr<Db> db;
-        if (pick < 2) {
-            db = nativeForm(t, pick == 0, NativeTarget{}, saved, false);
-        } else if (pick - 2 < sources.size()) {
-            db = dsnForm(t, sources[pick - 2].name, saved);
-        } else if (pick - 2 < sources.size() + drivers.size()) {
-            db = driverForm(t, drivers[pick - 2 - sources.size()].name, saved);
+        if (pick < natives) {
+            const NativeServer& n = kNativeServers[pick];
+            NativeTarget target;
+            target.port = n.port;
+            target.user = n.user;
+            target.database = n.database;
+            db = nativeForm(t, n.pg, target, saved, false, n.name);
+        } else if (pick < known) {
+            const std::string& driver = found[pick - natives];
+            if (driver.empty()) {
+                const OdbcServer& s = servers[pick - natives];
+                messageBox(t, std::string(s.name) + " needs an ODBC driver",
+                           std::string(s.install) + "\n\nThen open this list again.");
+            } else {
+                db = driverForm(t, driver, saved, servers[pick - natives].name);
+            }
+        } else if (pick - known < sources.size()) {
+            db = dsnForm(t, sources[pick - known].name, saved);
+        } else if (pick - known < sources.size() + drivers.size()) {
+            db = driverForm(t, drivers[pick - known - sources.size()].name, saved);
         } else {
             db = stringForm(t, saved);
         }
