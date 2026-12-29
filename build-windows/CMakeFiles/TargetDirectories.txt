@@ -1,0 +1,9 @@
+D:/Projects/sqliteman/build-windows/CMakeFiles/sqlite3_lib.dir
+D:/Projects/sqliteman/build-windows/CMakeFiles/sqliteman.dir
+D:/Projects/sqliteman/build-windows/CMakeFiles/dbman.dir
+D:/Projects/sqliteman/build-windows/CMakeFiles/edit_cache.dir
+D:/Projects/sqliteman/build-windows/CMakeFiles/rebuild_cache.dir
+D:/Projects/sqliteman/build-windows/CMakeFiles/list_install_components.dir
+D:/Projects/sqliteman/build-windows/CMakeFiles/install.dir
+D:/Projects/sqliteman/build-windows/CMakeFiles/install/local.dir
+D:/Projects/sqliteman/build-windows/CMakeFiles/install/strip.dir
