@@ -32,6 +32,12 @@ public:
     std::string product() const override { return dbms_ + (version_.empty() ? "" : " " + version_); }
     std::string name() const override;
 
+    bool hasDatabaseList() const override {
+        return dialect_ == Dialect::SqlServer || dialect_ == Dialect::MySql || dialect_ == Dialect::Postgres;
+    }
+    std::vector<std::string> listDatabases(std::string& error) const override;
+    const std::string& connectionString() const { return connection_; }  // with the password: memory only
+
     std::string quote(const std::string& ident) const override;
     std::string table(const std::string& name) const override;
     LimitStyle limitStyle() const override;
@@ -76,6 +82,7 @@ private:
 
     void* env_ = nullptr;
     void* dbc_ = nullptr;
+    std::string connection_;
     std::string label_;
     std::string dbms_;
     std::string version_;

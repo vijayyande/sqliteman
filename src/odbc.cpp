@@ -412,6 +412,7 @@ bool OdbcDatabase::open(const std::string& connectionString, std::string& error)
     }
     env_ = env;
     dbc_ = dbc;
+    connection_ = connectionString;
 
     dbms_ = info(SQL_DBMS_NAME);
     version_ = info(SQL_DBMS_VER);
@@ -571,6 +572,21 @@ LimitStyle OdbcDatabase::limitStyle() const {
 }
 
 // ---- catalog ----------------------------------------------------------------
+
+std::vector<std::string> OdbcDatabase::listDatabases(std::string& error) const {
+    const QueryResult r = execute(dialect_ == Dialect::SqlServer ? "SELECT name FROM sys.databases WHERE state = 0 ORDER BY name"
+                                  : dialect_ == Dialect::MySql   ? "SHOW DATABASES"
+                                                                 : "SELECT datname FROM pg_database WHERE datallowconn AND NOT "
+                                                                   "datistemplate ORDER BY datname");
+    if (!r.ok) {
+        error = r.error;
+    }
+    std::vector<std::string> out;
+    for (const auto& row : r.rows) {
+        out.push_back(row[0].data);
+    }
+    return out;
+}
 
 std::vector<DbObject> OdbcDatabase::listObjects(std::string& error) const {
     std::vector<DbObject> out;

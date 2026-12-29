@@ -15,6 +15,7 @@ It builds two programs from the same screens:
 - **File browser** with sizes, dates, type-to-search, hidden-file and databases-only filters, drive switching on Windows, and a preview of the tables inside a database
 - **Workspace** with a table/view list, structure panel and live data preview
 - **Tabs**: keep several tables, SQL consoles and query builders open at once; each keeps its filter, text and results while you work in another
+- **Database list** (`dbman`): see the databases on a PostgreSQL, MySQL or SQL Server server and switch between them without logging in again
 - **Data grid** with sorting, filtering, paging and CSV export
 - **One-screen dialogs**: a connection form shows host, port, database, user and password together with a **Test** button (`Ctrl+T`), and creating a table is a single screen with the name and a row per column (type, PK, NOT NULL, UNIQUE, default)
 - **Row editor dialog** for editing, inserting and copying rows, with explicit NULL, column defaults and a multi-line editor
@@ -61,7 +62,7 @@ It needs a compiler with C++17 `<filesystem>` (GCC 8 or newer), `make` and CMake
 
 | | Ubuntu, Debian | AlmaLinux, Rocky, Fedora | Without it |
 | --- | --- | --- | --- |
-| ODBC headers | `unixodbc-dev` | `unixODBC-devel` | only `sqliteman` is built |
+| ODBC headers | `unixodbc-dev` | `unixODBC-devel` (repository `crb` on AlmaLinux and Rocky 9 or newer) | only `sqliteman` is built |
 | Static C and C++ libraries | `libc6-dev`, `g++` | `glibc-static`, `libstdc++-static` (repository `crb`, or `powertools` on version 8) | the programs depend on the libraries of the system they were built on |
 
 **One binary for many distributions.** With the static libraries, `sqliteman` is fully static and runs on any Linux of the same processor type. `dbman` has to load database drivers at run time, so it needs glibc of the version it was built with or newer: build it on the oldest system you want to support. Built on AlmaLinux 8 it needs glibc 2.28. On Alpine, build it there. unixODBC, `libpq` and `libmariadb` are looked for only when you use them, so `dbman` starts without them.
@@ -139,9 +140,9 @@ Limits: MongoDB 3.6 or newer; login with SCRAM-SHA-256 (the default for users cr
 - **Redis 5:** the screens, against a local server.
 - **One-screen forms:** the new-table dialog, and the connection form with PostgreSQL (no server) and MongoDB (test server). The MySQL, Redis and ODBC versions of the form have not been run since it replaced the old prompts.
 - **MongoDB:** the codec, hashing and login maths against published test vectors, and the screens against a test server written independently of this code. **Not yet tried against a real MongoDB.**
-- **PostgreSQL:** the library loads and reports connection errors, but **no PostgreSQL server was available**, so the query path is untested.
+- **PostgreSQL 14 (built-in driver):** the SQL checks, the database list and the connection form, against a local server.
 - **CockroachDB, YugabyteDB, Redshift, TiDB, SingleStore, SQL Server, Oracle, Db2, Firebird, Snowflake, ClickHouse and DuckDB:** the entries and forms exist, but **none has been tried against a real server**.
-- **Linux:** the build script's logic was tested with stand-in tools, but nothing has been compiled or run on Linux since the portability changes.
+- **Linux:** built and self-tested on GitHub for AlmaLinux 8 and 10, Ubuntu, Debian, Arch, openSUSE and Alpine. The screens and server connections have not been tested there.
 
 Use a terminal with 256 colours and a font with box-drawing characters (Windows Terminal works well).
 
@@ -153,10 +154,10 @@ Use a terminal with 256 colours and a font with box-drawing characters (Windows 
 | --- | --- |
 | Start screen | `Enter` open · `1`–`9` open a recent file · `Del` remove it from the list · `t` theme |
 | File browser | `Enter` open · `←` parent · type to search · `F2` only databases · `F3` hidden · `F4` go to path · `F5` new database |
-| Workspace | `Enter` data · `v` query builder · `:` SQL · `n` new table · `s` structure · `F2` rename · `Del` drop · `o` open |
+| Workspace | `d` databases on the server (`dbman`) · `Enter` data · `v` query builder · `:` SQL · `n` new table · `s` structure · `F2` rename · `Del` drop · `o` open |
 | Tabs (workspace) | `F7` / `F6` next / previous (also `Ctrl+PgDn` / `Ctrl+PgUp`, `Alt+→` / `Alt+←`) · `Alt+1`–`Alt+9` go to a tab · `Ctrl+T` new · `Ctrl+W` close · `Esc` back to the table list, leaving the tab open |
 | Data grid | `Enter` edit row · `c` edit cell · `i` insert · `y` copy row · `Del` delete · `/` filter · `s` sort · `x` CSV |
-| Connection form | `Tab` next field · `Ctrl+T` test · `Enter` on Connect · `Esc` cancel |
+| Connection form | `Tab` next field · `Ctrl+T` test · `Ctrl+L` list the databases on the server · `Enter` on Connect · `Esc` cancel |
 | New table | `Tab` next cell · `Space` toggle PK / NN / UQ · `Enter` on Type picks a type · `Ins` or `Ctrl+N` add column · `Ctrl+D` remove column · `Ctrl+S` create |
 | Row dialog | `Ctrl+S` save · `Ctrl+N` NULL · `Ctrl+D` default (insert) · `Ctrl+R` revert (edit) · `Ctrl+E` big editor |
 | Query builder | `a` add table · `Space` show column · `*` all columns · `f` filter · `s` sort · `g` aggregate · `n` output name · `m` calculated column · `j` join · `z` / `y` undo / redo · `w` save · `o` open saved · `Tab` pane · `F5` run · `e` to console · `F1` help |
@@ -172,7 +173,7 @@ Use a terminal with 256 colours and a font with box-drawing characters (Windows 
 - Rows in views, and in tables without a rowid or primary key, are read-only.
 - Grids show 200 rows per page; query results are capped at 10,000 rows.
 - The SQL console runs whatever you type, without confirmation.
-- Tabs belong to the open database: opening another one closes them. Redis and MongoDB have no tabs.
+- Tabs belong to the open database: opening another one closes them, after asking if one holds a query. Redis and MongoDB have no tabs.
 - Query history and open tabs last until you quit; save a design with `w` to keep it.
 - The query builder covers `SELECT` with joins; subqueries and unions need the SQL console.
 

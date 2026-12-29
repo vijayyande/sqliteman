@@ -108,6 +108,10 @@ public:
     virtual bool renameColumn(const std::string& table, const std::string& from, const std::string& to,
                               std::string& error) = 0;
 
+    // The databases on the server behind this connection, for products that have several.
+    virtual bool hasDatabaseList() const { return false; }
+    virtual std::vector<std::string> listDatabases(std::string&) const { return {}; }
+
     // One statement. A positive budgetMs stops statements that run longer; the
     // first `skip` rows are read and dropped.
     virtual QueryResult execute(const std::string& sql, const std::vector<Value>& binds = {},

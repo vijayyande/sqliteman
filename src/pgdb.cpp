@@ -131,6 +131,7 @@ public:
     }
 
     bool open(const NativeTarget& t, std::string& error) {
+        target_ = t;
         PgApi& a = api();
         if (!a.error.empty()) {
             error = a.error;

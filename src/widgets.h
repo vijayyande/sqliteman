@@ -62,10 +62,16 @@ struct ConnField {
 // Tries a connection with the values entered; true when it worked. `message` is shown either way.
 using ConnTest = std::function<bool(const std::vector<ConnField>&, std::string& message)>;
 
+// Values to choose from for one field (the databases on the server), fetched with Ctrl+L.
+struct ConnChoices {
+    size_t field = 0;
+    std::function<std::vector<std::string>(const std::vector<ConnField>&, std::string& error)> fetch;
+};
+
 // Every parameter on one screen, with a Test button. Returns true when the user chose Connect (the
 // fields hold the values), false on Cancel. `focus` is the field that starts with the cursor.
 bool connectionForm(Tui& t, const std::string& title, std::vector<ConnField>& fields, const ConnTest& test,
-                    size_t focus = 0);
+                    size_t focus = 0, const ConnChoices& choices = {});
 
 // ---- row editor dialog ----------------------------------------------------
 

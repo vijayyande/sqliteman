@@ -34,10 +34,11 @@ elif command -v dnf >/dev/null 2>&1 || command -v yum >/dev/null 2>&1 || command
     install="$pm install" assume="-y"
     p_gxx="gcc-c++" p_static="glibc-static libstdc++-static" p_odbc="unixODBC-devel"
     p_run="unixODBC" p_pg="libpq" p_my="mariadb-connector-c"
-    # AlmaLinux, Rocky and CentOS keep the static libraries in a repository that is off by default.
+    # AlmaLinux, Rocky and CentOS keep the static libraries, and from version 9 the ODBC headers, in a
+    # repository that is off by default.
     case "$os_id:$os_version" in
     almalinux:8* | rocky:8* | centos:8*) p_static="--enablerepo=powertools $p_static" ;;
-    almalinux:* | rocky:* | centos:*) p_static="--enablerepo=crb $p_static" ;;
+    almalinux:* | rocky:* | centos:*) p_static="--enablerepo=crb $p_static" p_odbc="--enablerepo=crb $p_odbc" ;;
     esac
 elif command -v pacman >/dev/null 2>&1; then
     pm=pacman install="pacman -S --needed" assume="--noconfirm"

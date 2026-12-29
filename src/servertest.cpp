@@ -4,6 +4,7 @@
 #include "connect.h"
 #include "serverdb.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <iostream>
 #include <string>
@@ -33,6 +34,17 @@ int serverSelfTest(const std::string& url) {
     }
     Db& db = *dbp;
     std::cout << "connected to " << db.product() << " (" << db.path() << ")\n";
+
+    const std::vector<std::string> databases = db.listDatabases(err);
+    check(!databases.empty(), "database list: " + err);
+    check(target.database.empty() || std::find(databases.begin(), databases.end(), target.database) != databases.end(),
+          "the open database is listed");
+    for (const auto& other : databases) {
+        std::string saved;
+        const auto second = openOnSameServer(db, other, saved, err);
+        check(second && second->name() == other, "switch to " + other + ": " + err);
+        check(target.password.empty() || saved.find(target.password) == std::string::npos, "no password in the saved entry");
+    }
 
     // Leftovers of an earlier failed run.
     db.execute("DROP TABLE IF EXISTS " + db.quote("dbman_selftest_orders"));

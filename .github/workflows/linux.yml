@@ -35,10 +35,15 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build and self-test
         run: |
+          set -o pipefail
           prepare=true
           case "${{ matrix.image }}" in archlinux*) prepare="pacman -Syu --noconfirm" ;; esac
           docker run --rm -v "$PWD:/src" -w /src "${{ matrix.image }}" \
-            sh -c "$prepare && sh build-linux.sh -y && test -x build-linux/sqliteman && test -x build-linux/dbman"
+            sh -c "$prepare && sh build-linux.sh -y && test -x build-linux/sqliteman && test -x build-linux/dbman" 2>&1 | tee build.txt || {
+              # Show the end of the log on the run's page as well.
+              echo "::error title=${{ matrix.image }}::$(tail -n 40 build.txt | sed 's/%/%25/g' | sed ':a;N;$!ba;s/\n/%0A/g')"
+              exit 1
+            }
       - if: matrix.image == 'almalinux:8'
         uses: actions/upload-artifact@v4
         with:

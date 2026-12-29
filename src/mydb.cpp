@@ -121,6 +121,7 @@ public:
     }
 
     bool open(const NativeTarget& t, std::string& error) {
+        target_ = t;
         MyApi& a = api();
         if (!a.failure.empty()) {
             error = a.failure;

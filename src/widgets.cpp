@@ -811,7 +811,7 @@ void Grid::draw(Tui& t, const Rect& r, const std::vector<std::string>& columns,
 // ---- connection form ------------------------------------------------------
 
 bool connectionForm(Tui& t, const std::string& title, std::vector<ConnField>& fields, const ConnTest& test,
-                    size_t focus) {
+                    size_t focus, const ConnChoices& choices) {
     Backdrop back(t);
     const size_t n = fields.size();
     std::vector<TextBuffer> buffers(n);
@@ -895,7 +895,8 @@ bool connectionForm(Tui& t, const std::string& title, std::vector<ConnField>& fi
             }
         }
         const std::string hint = at < n && !fields[at].hint.empty() ? fields[at].hint
-                                                                     : "Tab next · Ctrl+T test · Enter on Connect · Esc cancel";
+                                                                     : choices.fetch ? "Tab next · Ctrl+T test · Ctrl+L database list · Enter on Connect · Esc cancel"
+                                                                    : "Tab next · Ctrl+T test · Enter on Connect · Esc cancel";
         t.text(r.y + r.h - 2, r.x + 3, hint, theme::PanelMuted, r.w - 6);
         t.flush();
     };
@@ -922,6 +923,27 @@ bool connectionForm(Tui& t, const std::string& title, std::vector<ConnField>& fi
         }
         if (k.isCtrl('t') || k.key == Key::F5) {
             runTest();
+            continue;
+        }
+        if (k.isCtrl('l') && choices.fetch) {
+            sync();
+            status = "Asking the server for its databases…";
+            statusOk = true;
+            render();
+            std::string error;
+            const std::vector<std::string> names = choices.fetch(fields, error);
+            status = names.empty() ? (error.empty() ? "The server lists no databases" : error) : std::string();
+            statusOk = false;
+            if (!names.empty()) {
+                render();
+                const auto it = std::find(names.begin(), names.end(), buffers[choices.field].text);
+                const int pick = popupMenu(t, "Databases on the server", names,
+                                           it == names.end() ? 0 : static_cast<int>(it - names.begin()));
+                if (pick >= 0) {
+                    buffers[choices.field].set(names[static_cast<size_t>(pick)]);
+                    at = choices.field;
+                }
+            }
             continue;
         }
         if (k.key == Key::Tab || k.key == Key::Down) {

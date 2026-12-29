@@ -151,6 +151,28 @@ std::string ServerDb::table(const std::string& name) const {
 
 // ---- catalog ----------------------------------------------------------------
 
+std::vector<std::string> ServerDb::listDatabases(std::string& error) const {
+    const QueryResult r = run(kind_ == Kind::Postgres
+                                  ? "SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate ORDER BY datname"
+                                  : "SHOW DATABASES",
+                              {}, 0, 0);
+    if (!r.ok) {
+        error = r.error;
+        return {};
+    }
+    std::vector<std::string> out;
+    for (size_t i = 0; i < r.rows.size(); ++i) {
+        out.push_back(text(r, i, 0));
+    }
+    // The server's own databases come last.
+    std::stable_partition(out.begin(), out.end(), [&](const std::string& name) {
+        return kind_ == Kind::Postgres || (name != "mysql" && name != "sys" && name != "information_schema" &&
+                                           name != "performance_schema" && name != "INFORMATION_SCHEMA" &&
+                                           name != "PERFORMANCE_SCHEMA");
+    });
+    return out;
+}
+
 std::vector<DbObject> ServerDb::listObjects(std::string& error) const {
     std::vector<DbObject> out;
     const std::string pgTables =

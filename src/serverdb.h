@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 
-// Where a server database lives. The password is never stored anywhere.
+// Where a server database lives. The password is kept in memory only, never saved.
 struct NativeTarget {
     std::string host = "localhost";
     std::string port;
@@ -33,6 +33,11 @@ public:
     const std::string& path() const override { return label_; }
     std::string product() const override { return dbms_ + (version_.empty() ? "" : " " + version_); }
     std::string name() const override { return databaseName_.empty() ? dbms_ : databaseName_; }
+
+    bool hasDatabaseList() const override { return true; }
+    std::vector<std::string> listDatabases(std::string& error) const override;
+    Kind kind() const { return kind_; }
+    const NativeTarget& target() const { return target_; }  // how this connection was made
 
     std::string quote(const std::string& ident) const override;
     std::string table(const std::string& name) const override;
@@ -70,6 +75,7 @@ protected:
                   const std::string& database, const std::string& defaultSchema);
 
     Kind kind_;
+    NativeTarget target_;
 
 private:
     struct Source {

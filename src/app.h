@@ -52,6 +52,7 @@ private:
     bool openConnection(const std::string& connectionString);
     std::vector<std::string> recentEntries() const;
     bool chooseDatabase();
+    bool chooseOnServer();  // another database of the connected server
     bool home();       // false means quit
     void workspace();   // runs the tabs; returns when the user goes back to the home screen
     bool objectList();  // the first tab; false to leave the workspace

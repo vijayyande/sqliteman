@@ -84,6 +84,9 @@ else()
         SQLITE_ENABLE_FTS5 SQLITE_ENABLE_RTREE SQLITE_ENABLE_MATH_FUNCTIONS SQLITE_ENABLE_DBSTAT_VTAB
         SQLITE_OMIT_LOAD_EXTENSION)
     target_link_libraries(sqlite3_lib PUBLIC Threads::Threads)
+    if(NOT MSVC)
+        target_compile_options(sqlite3_lib PRIVATE -w)  # not our code: newer compilers warn about it harmlessly
+    endif()
 endif()
 
 # ---- programs -----------------------------------------------------------------

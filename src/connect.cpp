@@ -203,7 +203,8 @@ std::unique_ptr<Db> nativeForm(Tui& t, bool pg, NativeTarget target, std::string
     std::vector<ConnField> fields = {
         {"Server host", target.host.empty() ? "localhost" : target.host, false, "Name or address of the server"},
         {"Port", target.port.empty() ? (pg ? "5432" : "3306") : target.port, false, "Empty for the default"},
-        {"Database", target.database, false, pg ? "The database to open" : "Empty to list every database"},
+        {"Database", target.database, false, pg ? "The database to open. Ctrl+L lists those on the server"
+                                                  : "Empty to show the tables of all. Ctrl+L lists those on the server"},
         {"User name", target.user.empty() ? (pg ? "postgres" : "root") : target.user, false, ""},
         {"Password", "", true, "Empty for none. Never saved"},
     };
@@ -224,7 +225,29 @@ std::unique_ptr<Db> nativeForm(Tui& t, bool pg, NativeTarget target, std::string
         message = "Connected to " + db->path();
         return true;
     };
-    while (connectionForm(t, title, fields, test, focusPassword ? 4 : 0)) {
+    const ConnChoices choices = {2, [&](const std::vector<ConnField>& f, std::string& error) {
+        NativeTarget n = build(f);
+        // PostgreSQL needs some database to connect to: the one typed, else the usual one.
+        std::vector<std::string> tries = {std::string()};
+        if (pg) {
+            tries = {"postgres"};
+            if (!n.database.empty() && n.database != "postgres") {
+                tries.insert(tries.begin(), n.database);
+            }
+        }
+        for (const auto& name : tries) {
+            n.database = name;
+            error.clear();
+            if (const auto db = pg ? openPostgres(n, error) : openMySql(n, error)) {
+                return db->listDatabases(error);
+            }
+            if (error.find("does not exist") == std::string::npos) {
+                break;  // a wrong password or address will not get better
+            }
+        }
+        return std::vector<std::string>{};
+    }};
+    while (connectionForm(t, title, fields, test, focusPassword ? 4 : 0, choices)) {
         const NativeTarget chosen = build(fields);
         if (chosen.host.empty()) {
             messageBox(t, "Cannot connect", "Enter the server host.", true);
@@ -345,7 +368,16 @@ std::unique_ptr<Db> driverForm(Tui& t, const std::string& driver, std::string& s
         return f[4].value.empty() ? conn : conn + "PWD=" + braced(f[4].value) + ";";
     };
     const ConnTest test = [&](const std::vector<ConnField>& f, std::string& message) { return testOdbc(build(f), message); };
-    while (connectionForm(t, title, fields, test)) {
+    ConnChoices choices;
+    if (sqlServer) {
+        fields[2].hint = "Empty for the default. Ctrl+L lists those on the server";
+        choices = {2, [&](std::vector<ConnField> f, std::string& error) {
+            f[2].value.clear();
+            OdbcDatabase db;
+            return db.open(build(f), error) ? db.listDatabases(error) : std::vector<std::string>{};
+        }};
+    }
+    while (connectionForm(t, title, fields, test, 0, choices)) {
         const std::string conn = build(fields);
         auto db = std::make_unique<OdbcDatabase>();
         std::string err;
@@ -680,4 +712,65 @@ std::unique_ptr<Db> reconnect(Tui& t, const std::string& spec, std::string& save
         return nullptr;
     }
     return tryConnect(t, conn, saved);
+}
+
+std::unique_ptr<Db> openOnSameServer(const Db& current, const std::string& name, std::string& saved, std::string& error) {
+    if (const auto* server = dynamic_cast<const ServerDb*>(&current)) {
+        const bool pg = server->kind() == ServerDb::Kind::Postgres;
+        NativeTarget target = server->target();
+        target.database = name;
+        auto db = pg ? openPostgres(target, error) : openMySql(target, error);
+        if (db) {
+            saved = nativeSpec(pg, target);  // holds no password
+        }
+        return db;
+    }
+    if (const auto* odbc = dynamic_cast<const OdbcDatabase*>(&current)) {
+        std::string conn;
+        for (const auto& p : parse(odbc->connectionString())) {
+            const std::string key = lower(p.key);
+            if (key != "database" && key != "initial catalog" && key != "db") {
+                conn += p.key + "=" + p.raw + ";";
+            }
+        }
+        if (!name.empty()) {
+            conn += "Database=" + braced(name) + ";";
+        }
+        auto db = std::make_unique<OdbcDatabase>();
+        if (db->open(conn, error)) {
+            saved = "odbc:" + withoutPassword(conn);
+            return db;
+        }
+        return nullptr;
+    }
+    error = "This is not a server connection.";
+    return nullptr;
+}
+
+std::unique_ptr<Db> chooseServerDatabase(Tui& t, const Db& current, std::string& saved) {
+    std::string error;
+    std::vector<std::string> names = current.listDatabases(error);
+    if (names.empty()) {
+        messageBox(t, "Databases", error.empty() ? "The server lists no databases." : error, true);
+        return nullptr;
+    }
+    std::vector<std::string> items = names;
+    const auto* server = dynamic_cast<const ServerDb*>(&current);
+    if (server && server->kind() == ServerDb::Kind::MySql) {
+        names.insert(names.begin(), std::string());
+        items.insert(items.begin(), "(tables of all databases)");
+    }
+    const auto it = std::find(names.begin(), names.end(), current.name());
+    int selected = it == names.end() ? 0 : static_cast<int>(it - names.begin());
+    if (it != names.end()) {
+        items[static_cast<size_t>(selected)] += "   (open)";
+    }
+    while ((selected = popupMenu(t, "Databases on the server", items, selected)) >= 0) {
+        auto db = openOnSameServer(current, names[static_cast<size_t>(selected)], saved, error);
+        if (db) {
+            return db;
+        }
+        messageBox(t, "Cannot open " + names[static_cast<size_t>(selected)], error, true);
+    }
+    return nullptr;
 }

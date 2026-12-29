@@ -58,6 +58,12 @@ std::string csvCell(const Value& v) {
     return out + "\"";
 }
 
+// True when closing the tab would lose a query the user wrote.
+bool hasQuery(const AppTab& tab) {
+    return (tab.kind == AppTab::Kind::Sql && tab.editor.text.find_first_not_of(" \t\r\n") != std::string::npos) ||
+           (tab.kind == AppTab::Kind::Builder && !tab.builder.query.tables.empty());
+}
+
 }  // namespace
 
 App::App(std::string initialPath) : pendingPath_(std::move(initialPath)) {}
@@ -89,6 +95,11 @@ bool App::openPath(const std::string& path) {
 // Makes `db` the current database. A failed open never gets here, so the
 // previous database stays usable.
 bool App::adopt(std::unique_ptr<Db> db, const std::string& recentEntry) {
+    const auto queries = std::count_if(tabs_.begin(), tabs_.end(), [](const auto& tab) { return hasQuery(*tab); });
+    if (queries > 0 && !confirmBox(tui_, "Open another database",
+                                   "This closes all tabs, " + std::to_string(queries) + " with a query in it. Continue?", true)) {
+        return false;
+    }
     db_ = std::move(db);
     tabs_.clear();
     active_ = sqlCount_ = buildCount_ = 0;
@@ -111,6 +122,12 @@ bool App::connectServer() {
     return db && adopt(std::move(db), saved);
 }
 
+bool App::chooseOnServer() {
+    std::string saved;
+    auto db = chooseServerDatabase(tui_, *db_, saved);
+    return db && adopt(std::move(db), saved);
+}
+
 void App::connectNoSql(const std::string& spec) {
     std::string saved;
     browseNoSql(tui_, spec, saved);
@@ -130,6 +147,10 @@ bool App::openConnection(const std::string& connectionString) {
 }
 #else
 void App::connectNoSql(const std::string&) {}
+
+bool App::chooseOnServer() {
+    return false;
+}
 
 bool App::connectServer() {
     return false;
@@ -426,9 +447,7 @@ bool App::closeTab() {
         return false;
     }
     const AppTab& tab = *tabs_[static_cast<size_t>(active_ - 1)];
-    const bool work = (tab.kind == AppTab::Kind::Sql && tab.editor.text.find_first_not_of(" \t\r\n") != std::string::npos) ||
-                      (tab.kind == AppTab::Kind::Builder && !tab.builder.query.tables.empty());
-    if (work && !confirmBox(tui_, "Close tab", "Close " + tab.title + " and discard its query?", true)) {
+    if (hasQuery(tab) && !confirmBox(tui_, "Close tab", "Close " + tab.title + " and discard its query?", true)) {
         return false;
     }
     tabs_.erase(tabs_.begin() + (active_ - 1));
@@ -580,7 +599,8 @@ bool App::objectList() {
                 tui_.text(data.y + 1, data.x + 2, info.sample.error, theme::Error, data.w - 4);
             }
         }
-        tui_.statusBar("Enter:data|v:query builder|::SQL|F6 F7:tabs|n:new table|s:structure|F2:rename|Del:drop|o:open|t:theme|Esc:home");
+        tui_.statusBar(std::string(db_->hasDatabaseList() ? "d:databases|" : "") +
+                       "Enter:data|v:query builder|::SQL|F6 F7:tabs|n:new table|s:structure|F2:rename|Del:drop|o:open|t:theme|Esc:home");
         tui_.flush();
 
         const KeyEvent k = tui_.readKey();
@@ -621,6 +641,11 @@ bool App::objectList() {
         } else if (k.is('n')) {
             createTableWizard();
             stale = true;
+        } else if (k.is('d') && db_->hasDatabaseList()) {
+            if (chooseOnServer()) {
+                stale = true;
+                showTabs();
+            }
         } else if (k.is('o')) {
             tui_.setTabs({}, 0);  // the file browser has its own title
             if (chooseDatabase()) {
