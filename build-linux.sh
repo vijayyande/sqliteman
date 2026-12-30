@@ -182,10 +182,11 @@ jobs="$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)"
     cmake -S "$src" -B "$work" -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="-Wall -Wextra" &&
         cmake --build "$work" -- -j"$jobs" &&
         (cd "$work" && ./sqliteman --self-test) &&
-        cp "$work/sqliteman" "$out/sqliteman" &&
+        # Copying over an existing file would keep its permissions, which may not allow running it.
+        rm -f "$out/sqliteman" && cp "$work/sqliteman" "$out/sqliteman" &&
         { if [ -x "$work/dbman" ]; then
               (cd "$work" && ./dbman --self-test && ./dbman --self-test-odbc && ./dbman --self-test-mongo) &&
-                  cp "$work/dbman" "$out/dbman"
+                  rm -f "$out/dbman" && cp "$work/dbman" "$out/dbman"
           else
               echo "dbman not built (install the unixODBC headers to build it)"
           fi; } &&

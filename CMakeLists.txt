@@ -6,6 +6,10 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 
+# SQLite is C, so CMake would add the C compiler's own libraries to the C++ link. The C++ compiler
+# already links what it needs, and GCC 16 (Fedora) names one, gcc_s_asneeded, that breaks -static.
+set(CMAKE_C_IMPLICIT_LINK_LIBRARIES "")
+
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
@@ -53,8 +57,7 @@ if(NOT MSVC)
     endif()
 
     # Many distributions do not install static system libraries: link what is there.
-    # Test exactly the options and libraries configure_app uses: GCC 16 on Fedora passed a simpler
-    # test and then failed to link the program.
+    # Test the same options and libraries that configure_app uses.
     set(STATIC_OPTIONS -static)
     set(STATIC_RUNTIME_OPTIONS -static-libgcc -static-libstdc++)
     set(CMAKE_REQUIRED_LIBRARIES ${FS_LIBRARY} Threads::Threads ${CMAKE_DL_LIBS})
